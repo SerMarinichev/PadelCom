@@ -456,7 +456,7 @@ function orderRounds(rounds, n) {
 // partner costs most, a third meeting with the same opponent next, and within
 // those limits opponents are spread as evenly as possible. `init` carries the
 // history so far in index space.
-function searchSchedule(n, c, R, init, seed, effort = 1) {
+function searchSchedule(n, c, R, init, seed, effort = 1, cap = 600000) {
   const s = n - 4 * c, width = 4 * c;
   const rand = seededRandom(seed);
   const P = Array.from({ length: n }, (_, i) => Int16Array.from(init ? init.partner[i] : new Array(n).fill(0)));
@@ -526,7 +526,7 @@ function searchSchedule(n, c, R, init, seed, effort = 1) {
 
   let best = { slots: slots.map((x) => [...x]), sit: sitPlan.map((x) => [...x]) }, bestCost = cost;
   if (width >= 4 && R > 0) {
-    const iters = Math.min(600000 * effort, 8000 * R * c * effort);
+    const iters = Math.min(cap * effort, 8000 * R * c * effort);
     for (let it = 0; it < iters && bestCost > 0; it++) {
       const T = 30 * Math.pow(0.02 / 30, it / iters);
       const pre = cost;
@@ -731,14 +731,19 @@ function replanRound(tournament, active) {
   for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) if (!partner[a][b]) fresh++;
   const wanted = Math.min(40, full > played ? full - played : 4); // past the planned length: 4 rounds ahead
   const seed = hashString(`replan:${ids.join("|")}:${played}:${tournament.courts}`);
+  // A handful of horizons, longest first, each search bounded — so a round is
+  // ready in well under a second or two even for large fields, on any machine.
+  const top = Math.min(wanted, Math.floor(fresh / (2 * c)));
+  const horizons = [...new Set([top, Math.ceil(top * 0.75), Math.ceil(top / 2), Math.ceil(top / 3), 2, 1])]
+    .filter((h) => h >= 1 && h <= top);
   let plan = null, fallback = null;
-  for (let h = Math.min(wanted, Math.floor(fresh / (2 * c))); h >= 1 && !plan; h--) {
-    const rounds = searchSchedule(n, c, h, init, seed + h);
+  for (const h of horizons) {
+    const rounds = searchSchedule(n, c, h, init, seed + h, 1, 120000);
     const r = added(rounds);
-    if (!r.p && !r.o) plan = rounds[0];
-    else if (!r.p && !fallback) fallback = rounds[0];
+    if (!r.p && !r.o) { plan = rounds[0]; break; }
+    if (!r.p && !fallback) fallback = rounds[0];
   }
-  if (!plan) plan = fallback || searchSchedule(n, c, wanted, init, seed)[0];
+  if (!plan) plan = fallback || searchSchedule(n, c, wanted, init, seed, 1, 120000)[0];
   const matches = plan.map(([t1, t2]) => ({ team1: t1.map((i) => ids[i]), team2: t2.map((i) => ids[i]) }));
   const on = new Set(matches.flatMap((m) => [...m.team1, ...m.team2]));
   return { matches, sitting: ids.filter((id) => !on.has(id)) };
