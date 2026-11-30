@@ -620,9 +620,10 @@ export function activityStandings(rows, days = null, now = null) {
       };
     })
     .filter((r) => r.matches > 0);
-  // Порядок: сначала сыгранные матчи (это и есть «кто больше играет»),
-  // при равенстве — набранные очки.
-  out.sort((a, b) => (b.matches - a.matches) || (b.pointsFor - a.pointsFor));
+  // Порядок: по набранным очкам, при равенстве — по числу сыгранных матчей.
+  // Очки — то, что игроки понимают под «набрал больше всех». Матчи остались
+  // вторым ключом: при равных очках выше тот, кто чаще выходил на корт.
+  out.sort((a, b) => (b.pointsFor - a.pointsFor) || (b.matches - a.matches));
   return out;
 }
 
