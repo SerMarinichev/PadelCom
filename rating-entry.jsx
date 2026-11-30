@@ -733,6 +733,17 @@ const ACTIVITY_PERIODS = [
   ["season", "Сезон", 365, "сезон"], ["all", "Всё время", null, "всего"],
 ];
 
+// Русское склонение по числу: 1 матч, 2 матча, 5 матчей.
+// Отдельная функция, потому что правило нетривиальное: 11-14 ведут себя
+// не так, как 1-4, и наивная проверка последней цифры даёт «11 матч».
+function plural(n, one, few, many) {
+  const mod10 = Math.abs(n) % 10, mod100 = Math.abs(n) % 100;
+  if (mod100 >= 11 && mod100 <= 14) return many;
+  if (mod10 === 1) return one;
+  if (mod10 >= 2 && mod10 <= 4) return few;
+  return many;
+}
+
 function ActivityTable({ rows, playersById, snapshots = [] }) {
   const [periodKey, setPeriodKey] = useState("month");
   const entry = ACTIVITY_PERIODS.find((p) => p[0] === periodKey) || ACTIVITY_PERIODS[0];
@@ -784,10 +795,14 @@ function ActivityTable({ rows, playersById, snapshots = [] }) {
           {/* В строке — рейтинг и его изменение за тот же период, что выбран
               кнопками. Турниры, матчи, очки и доля ушли в раскрытие: шесть
               колонок не оставляли места имени, и оно обрезалось до «Ру…». */}
+          {/* «Рейтинг» в заголовке не помещается рядом с «Очки» — слова
+              слипаются. PCR это та же величина и собственный термин
+              приложения, он короче и не требует пояснения. */}
           <div style={headRow}>
-            <span style={{ width: 26 }}>#</span><span style={{ flex: 1 }}>Игрок</span>
-            <span style={{ width: 56, textAlign: "right" }}>Рейтинг</span>
-            <span style={{ width: 56, textAlign: "right" }}>{entry[3]}</span>
+            <span style={{ width: 24 }}>#</span><span style={{ flex: 1 }}>Игрок</span>
+            <span style={{ width: 42, textAlign: "right", paddingLeft: 6 }}>Очки</span>
+            <span style={{ width: 44, textAlign: "right", paddingLeft: 6 }}>PCR</span>
+            <span style={{ width: 46, textAlign: "right", paddingLeft: 6 }}>{entry[3]}</span>
           </div>
           {standings.map((a, i) => (
             <ActivityRow key={a.id} a={a} i={i} row={byId[a.id]} playersById={playersById}
@@ -817,17 +832,30 @@ function ActivityRow({ a, i, row, playersById, days, refDate, periodLabel, snaps
   return (
     <div>
       <div onClick={() => setOpen((v) => !v)} style={{ display: "flex", alignItems: "center", padding: "10px 13px", borderTop: `1px solid ${C.rule}`, cursor: "pointer", background: open ? C.paperDim : (i === 0 ? "#F2F8F5" : C.card) }}>
-        <span style={{ width: 26, fontFamily: FM, fontSize: 12.5, fontWeight: i < 3 ? 700 : 400, color: i < 3 ? MEDAL[i] : C.slateFaint }}>{i + 1}</span>
+        <span style={{ width: 24, fontFamily: FM, fontSize: 12.5, fontWeight: i < 3 ? 700 : 400, color: i < 3 ? MEDAL[i] : C.slateFaint }}>{i + 1}</span>
         <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
           <Avatar player={p} size={26} />
-          <span style={open ? { wordBreak: "break-word" } : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {p ? fullName(p) : a.id}
+          <span style={{ minWidth: 0, lineHeight: 1.2 }}>
+            {/* Имя переносится, а не обрезается: три числовые колонки не
+                оставляют места длинным фамилиям, а «Шерзод Рахмату…» в
+                списке бесполезен. Строка под именем всё равно вторая. */}
+            <span style={{ display: "block", wordBreak: "break-word" }}>
+              {p ? fullName(p) : a.id}
+            </span>
+            {/* Порядок строится по числу матчей, и это число должно быть видно:
+                иначе непонятно, почему игрок с бо́льшими очками стоит ниже. */}
+            <span style={{ display: "block", fontSize: 10.5, color: C.slateFaint, fontFamily: FM }}>
+              {a.matches} {plural(a.matches, "матч", "матча", "матчей")} · {a.tournaments} турн.
+            </span>
           </span>
         </span>
-        <span style={{ width: 56, textAlign: "right", fontFamily: FM, fontWeight: 700, fontSize: 15, color: row ? C.violet : C.slateFaint }}>
+        <span style={{ width: 42, textAlign: "right", paddingLeft: 6, fontFamily: FM, fontSize: 13, fontWeight: 700, color: C.court }}>
+          {a.pointsFor}
+        </span>
+        <span style={{ width: 44, textAlign: "right", paddingLeft: 6, fontFamily: FM, fontWeight: 700, fontSize: 14, color: row ? C.violet : C.slateFaint }}>
           {row ? row.elo : "—"}
         </span>
-        <span style={{ width: 56, textAlign: "right", fontFamily: FM, fontSize: 12 }}>
+        <span style={{ width: 46, textAlign: "right", paddingLeft: 6, fontFamily: FM, fontSize: 11.5 }}>
           {noGames && <span style={{ color: C.slateFaint, fontSize: 11 }}>нет игр</span>}
           {!noGames && delta != null && delta !== 0 && (
             <span style={{ color: delta > 0 ? C.positive : C.negative }}>{delta > 0 ? "▲" : "▼"}{Math.abs(delta)}</span>
