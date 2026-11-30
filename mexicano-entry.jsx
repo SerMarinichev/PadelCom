@@ -4,7 +4,7 @@ import {
   FORMATS, buildRound, computeStandings, sortedStandings, buildHistory,
   activePlayerIds, recommendedRounds, restIsEven, playingCount, joinBaselineSitOuts,
 } from "./engine.js";
-import { computePCR } from "./pcr.js";
+import { computePCR, expectedShare } from "./pcr.js";
 
 // ---------- design tokens (kept in sync with the main app) ----------
 const C = {
@@ -431,8 +431,22 @@ function StandingsTable({ tournament, standings, playersById }) {
 // ============================================================================
 // One round
 // ============================================================================
-function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatch, onScore, canEnter, canEditSaved }) {
+function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatch, onScore, canEnter, canEditSaved, pcrElo }) {
   const nameOf = (id) => (playersById[id] ? fullName(playersById[id]) : "—");
+  // Ожидаемая доля очков для пары — до ввода счёта. Рейтинг пары это среднее
+  // партнёров; ровно от этой величины модель потом считает сдвиг. Пока
+  // ориентир виден только после матча, минус за победу читается как произвол.
+  const pairElo = (ids) => {
+    const vals = (ids || []).map((id) => (pcrElo && pcrElo[id] != null ? pcrElo[id] : null)).filter((v) => v != null);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  };
+  const forecast = (m) => {
+    const a = pairElo(m.team1), b = pairElo(m.team2);
+    if (a == null || b == null) return null;
+    const share = expectedShare(a, b);
+    const target = Number(pointsPerMatch) || 24;
+    return { share, target, points: Math.round(share * target) };
+  };
   return (
     <div style={{ background: C.card, border: `1px solid ${C.rule}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
       <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 10 }}>
@@ -461,6 +475,20 @@ function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatc
           <div key={mi} style={{ borderTop: mi === 0 ? "none" : `1px solid ${C.rule}`, paddingTop: mi === 0 ? 0 : 10, marginTop: mi === 0 ? 0 : 10 }}>
             <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 6 }}>
               <span style={{ fontSize: 10.5, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em" }}>Корт {m.court}</span>
+              {/* Ориентир до матча: столько очков модель ждёт от первой пары.
+                  Набрали больше — рейтинг вверх, меньше — вниз, даже при победе.
+                  Показываем всегда, и до ввода счёта, и после, чтобы результат
+                  можно было сверить с ожиданием прямо в строке. */}
+              {(() => {
+                const f = forecast(m);
+                if (!f) return null;
+                return (
+                  <span title={`Модель ждёт от первой пары ${Math.round(f.share * 100)}% разыгранных очков, то есть примерно ${f.points}:${f.target - f.points}. Больше — рейтинг растёт, меньше — снижается независимо от того, кто выиграл.`}
+                    style={{ fontSize: 10.5, color: C.slateFaint, border: `1px solid ${C.rule}`, borderRadius: 999, padding: "0 7px" }}>
+                    ожидание {f.points}:{f.target - f.points}
+                  </span>
+                );
+              })()}
               {/* Отметку ставит сервер в момент сохранения, не браузер. */}
               {saved && fmtTime(sm.scoredAt) && (
                 <span style={{ fontSize: 10.5, color: C.slateFaint, marginLeft: "auto" }} title={fmtDateTime(sm.scoredAt)}>
@@ -633,7 +661,7 @@ function ManualRoundEditor({ tournament, players, playersById, onSave, onCancel,
 // ============================================================================
 // Tournament view
 // ============================================================================
-function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit, isAdmin, levels }) {
+function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit, isAdmin, levels, pcrElo }) {
   const [local, setLocal] = useState(tournament);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -887,7 +915,7 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
       {local.rounds.map((r, i) => (
         <RoundCard key={i} round={r} roundIndex={i} playersById={playersById}
           savedMatches={((tournament.rounds || [])[i] || {}).matches || []}
-          pointsPerMatch={local.pointsPerMatch} onScore={onScore}
+          pointsPerMatch={local.pointsPerMatch} onScore={onScore} pcrElo={pcrElo}
           canEnter={canEdit && !local.finished} canEditSaved={isAdmin} />
       ))}
 
@@ -968,11 +996,14 @@ function App() {
   // Хук обязан стоять ДО любых ранних return. Полный пересчёт истории стоит
   // десятки миллисекунд — привязываем его к данным, иначе он гонялся бы на
   // каждое нажатие клавиши в форме создания турнира.
-  const pcrLevels = useMemo(() => {
-    const out = {};
-    if (!data) return out;
-    computePCR(data).forEach((r) => { out[r.id] = r.rating; });
-    return out;
+  // Один пересчёт на обе карты: уровень нужен движку жеребьёвки, Elo —
+  // ожидаемой доле очков в карточке раунда. Два отдельных useMemo гоняли бы
+  // полный пересчёт истории дважды.
+  const { levels: pcrLevels, elo: pcrElo } = useMemo(() => {
+    const levels = {}, elo = {};
+    if (!data) return { levels, elo };
+    computePCR(data).forEach((r) => { levels[r.id] = r.rating; elo[r.id] = r.elo; });
+    return { levels, elo };
   }, [data]);
 
   if (loadError) return <div style={{ padding: 24, fontFamily: FONT_BODY, color: C.negative }}>Не удалось загрузить данные: {loadError}</div>;
@@ -1025,7 +1056,7 @@ function App() {
         </div>
 
         {open ? (
-          <TournamentView tournament={open} players={players} venues={venues} canEdit={canEdit} isAdmin={isAdmin} levels={pcrLevels}
+          <TournamentView tournament={open} players={players} venues={venues} canEdit={canEdit} isAdmin={isAdmin} levels={pcrLevels} pcrElo={pcrElo}
             onBack={() => setOpenId(null)} onUpdate={update} />
         ) : (
           <>

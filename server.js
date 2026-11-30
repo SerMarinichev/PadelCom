@@ -117,6 +117,48 @@ function nowISOServer() {
   return new Date().toISOString();
 }
 
+// ---- снимки рейтинга -------------------------------------------------------
+// Рейтинг пересчитывается из всей истории при каждом открытии таблицы, поэтому
+// старые значения «плывут»: когда бывшие соперники играют новые матчи, их
+// оценка уточняется, а вместе с ней и ожидаемый счёт в уже сыгранных матчах.
+// Измеренное расхождение на недельной дельте доходило до 23 Elo — игрок видел
+// одно число в день турнира и другое неделю спустя.
+//
+// Снимок фиксирует, что рейтинг показывал НА МОМЕНТ завершения турнира.
+// Считает его сервер по той же модели, что и клиент: присланному клиентом
+// рейтингу доверять нельзя, а нужна здесь именно воспроизводимость.
+let pcrModulePromise = null;
+function loadPcrModule() {
+  // pcr.js — ESM, server.js — CommonJS, поэтому только динамический import.
+  // Модуль кэшируется: это чистый расчёт без состояния.
+  if (!pcrModulePromise) pcrModulePromise = import("./pcr.js");
+  return pcrModulePromise;
+}
+
+const RATING_SNAPSHOT_LIMIT = 400;   // примерно 4 года еженедельных турниров
+
+async function buildRatingSnapshot(data, tournamentId) {
+  const pcr = await loadPcrModule();
+  const rows = pcr.computePCR(data);
+  return {
+    id: `snap-${tournamentId || "manual"}-${Date.now().toString(36)}`,
+    at: nowISOServer(),
+    tournamentId: tournamentId || null,
+    lastGameDate: rows.lastGameDate || null,
+    gamesCount: rows.gamesCount || 0,
+    // Только зачётные: незачётные строки в таблице не показываются.
+    rows: rows.filter((r) => r.rated).map((r) => ({
+      playerId: r.id,
+      elo: r.elo,
+      conservative: r.conservative,
+      rating: r.rating,
+      rd: r.rd,
+      rdNow: r.rdNow,
+      games: r.games,
+    })),
+  };
+}
+
 // Проставляет отметки времени раундам и матчам турнира, сравнивая присланное
 // состояние с тем, что лежит на сервере. Новый раунд получает createdAt,
 // матч с впервые внесённым или изменённым счётом — scoredAt и автора.
@@ -450,7 +492,7 @@ async function updateBlob(mutator) {
 const PROTECTED_COLLECTIONS = [
   "players", "places", "placeTypes", "sessions", "eventTypes", "tournaments",
   "mexicanoTournaments", "matchRecords", "teams", "pairs", "polls",
-  "closedTransfers", "articles", "videos",
+  "closedTransfers", "articles", "videos", "ratingSnapshots",
 ];
 
 // Последний рубеж перед записью в хранилище. Через saveBlobInner проходит КАЖДАЯ
@@ -1404,7 +1446,8 @@ async function processTelegramUpdate(update, data) {
       const body = await readJsonBody(req);
       let found = false;
       let saved = null;
-      await updateBlob((data) => {
+      let justFinished = false;
+      await updateBlob(async (data) => {
         data.mexicanoTournaments = (data.mexicanoTournaments || []).map((t) => {
           if (t.id !== id) return t;
           found = true;
@@ -1437,9 +1480,28 @@ async function processTelegramUpdate(update, data) {
             id: t.id, createdAt: t.createdAt, createdBy: t.createdBy || null,
             updatedAt: nowISOServer(), updatedBy: editor,
           };
+          // Переход «идёт» → «завершён» — единственный момент, когда снимается
+          // рейтинг. Снимаем именно по переходу, а не по признаку finished:
+          // иначе каждое сохранение завершённого турнира плодило бы снимки.
+          if (!t.finished && next.finished === true) justFinished = true;
           saved = next;
           return next;
         });
+        if (justFinished) {
+          // Снимок строится уже ПОСЛЕ внесения турнира в data, чтобы в него
+          // попали его собственные матчи. Сбой расчёта не должен срывать
+          // сохранение самого турнира — результаты важнее снимка.
+          try {
+            const snap = await buildRatingSnapshot(data, id);
+            const list = Array.isArray(data.ratingSnapshots) ? data.ratingSnapshots : [];
+            // Один снимок на турнир: если турнир открывали заново и снова
+            // завершали, старый снимок заменяется, а не копится рядом.
+            data.ratingSnapshots = [...list.filter((s) => s && s.tournamentId !== id), snap]
+              .slice(-RATING_SNAPSHOT_LIMIT);
+          } catch (e) {
+            console.error(`[rating snapshot] не удалось снять рейтинг по турниру ${id}: ${e && e.message}`);
+          }
+        }
         return data;
       });
       if (!found) { send(res, 404, JSON.stringify({ error: "not found" }), { "Content-Type": "application/json" }); return; }
@@ -1603,6 +1665,10 @@ async function processTelegramUpdate(update, data) {
           // very next autosave from any open app tab would silently erase it.
           incoming.ntrpScale = current.ntrpScale || [];
           incoming.language = current.language || "ru";
+          // Снимки рейтинга пишет только сервер, при завершении турнира. Клиент
+          // это поле не присылает вовсе, поэтому обычное сохранение стёрло бы
+          // его целиком — а вместе с ним пропал бы весь смысл фиксации истории.
+          incoming.ratingSnapshots = current.ratingSnapshots || [];
           // Same staleness risk for matches recorded via the Telegram /матч bot flow:
           // finishMatchFlow() pushes directly into storage out-of-band from any open
           // app tab. A stale client save (loaded before the bot's match was added)
