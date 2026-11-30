@@ -201,26 +201,38 @@ function WeeklyBars({ series }) {
 }
 
 // Кто с кем и против кого — именно на этих встречах рейтинг и построен.
+// Список сворачивается только ради первого взгляда; «и ещё N» — кнопка,
+// а не сообщение: за ней стоят те же данные, прятать их незачем.
 function H2HList({ title, entries, playersById, limit = 6 }) {
+  const [all, setAll] = useState(false);
   if (!entries.length) return null;
+  const shown = all ? entries : entries.slice(0, limit);
   return (
     <div style={{ flex: "1 1 220px", minWidth: 0 }}>
       <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>{title}</div>
-      {entries.slice(0, limit).map((e) => {
+      {shown.map((e) => {
         const p = playersById[e.id];
         const share = e.pointsFor + e.pointsAgainst ? e.pointsFor / (e.pointsFor + e.pointsAgainst) : 0.5;
         return (
-          <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5, padding: "3px 0" }}>
+          <div key={e.id} style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 12.5, padding: "3px 0" }}>
             <Avatar player={p} size={20} />
-            <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p ? fullName(p) : e.id}</span>
-            <span style={{ fontFamily: FM, fontSize: 11.5, color: C.slateFaint }}>{e.wins}–{e.games - e.wins}</span>
+            {/* Имя не обрезаем: при нехватке ширины оно переносится. */}
+            <span style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>{p ? fullName(p) : e.id}</span>
+            <span style={{ fontFamily: FM, fontSize: 11.5, color: C.slateFaint, whiteSpace: "nowrap" }}>{e.wins}–{e.games - e.wins}</span>
             <span style={{ fontFamily: FM, fontSize: 11.5, width: 42, textAlign: "right", color: share >= 0.5 ? C.positive : C.negative }}>
               {Math.round(share * 100)}%
             </span>
           </div>
         );
       })}
-      {entries.length > limit && <div style={{ fontSize: 11, color: C.slateFaint, marginTop: 3 }}>и ещё {entries.length - limit}</div>}
+      {entries.length > limit && (
+        <button onClick={() => setAll((v) => !v)} style={{
+          fontSize: 11, color: C.action, background: "none", border: "none", padding: "4px 0 0",
+          cursor: "pointer", textDecoration: "underline",
+        }}>
+          {all ? "свернуть" : `показать все ${entries.length}`}
+        </button>
+      )}
     </div>
   );
 }
@@ -228,12 +240,18 @@ function H2HList({ title, entries, playersById, limit = 6 }) {
 // Последние матчи с вкладом каждого в рейтинг — чтобы на вопрос «почему у меня
 // столько» можно было ответить матчем, а не формулой.
 function ContributionList({ row, playersById, limit = 8 }) {
-  const items = row.history.slice(-limit).reverse();
+  const [all, setAll] = useState(false);
+  const total = (row.history || []).length;
+  // Свёрнуто — последние матчи, развёрнуто — вся история игрока: именно по ней
+  // и считается рейтинг, поэтому полный список должен быть доступен.
+  const items = (all ? [...row.history] : row.history.slice(-limit)).reverse();
   if (!items.length) return null;
   const nameOf = (id) => (playersById[id] ? fullName(playersById[id]) : id);
   return (
     <div style={{ marginTop: 12 }}>
-      <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>Последние матчи</div>
+      <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>
+        {all ? `Все матчи · ${total}` : "Последние матчи"}
+      </div>
       {items.map((h, i) => {
         const g = h.game;
         const mine = g.sideA.includes(row.id) ? g.sideA : g.sideB;
@@ -242,22 +260,33 @@ function ContributionList({ row, playersById, limit = 8 }) {
         const theirScore = g.sideA.includes(row.id) ? g.scoreB : g.scoreA;
         const partner = mine.find((id) => id !== row.id);
         return (
-          <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, padding: "5px 0", borderTop: i ? `1px solid ${C.rule}` : "none" }}>
+          <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12, padding: "5px 0", borderTop: i ? `1px solid ${C.rule}` : "none" }}>
             <span style={{ flex: 1, minWidth: 0 }}>
-              <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {/* Имена целиком, с переносом: обрезанная фамилия соперника
+                  делает строку бесполезной именно там, где её и читают. */}
+              <span style={{ display: "block", wordBreak: "break-word" }}>
                 {partner ? `с ${nameOf(partner)}` : "в одиночку"} против {theirs.map(nameOf).join(" / ")}
               </span>
               <span style={{ display: "block", fontSize: 10.5, color: C.slateFaint }}>
                 {g.date} · {g.label} · ожидалось {Math.round(h.expected * 100)}%, вышло {Math.round(h.share * 100)}%
               </span>
             </span>
-            <span style={{ fontFamily: FM, fontSize: 12, width: 48, textAlign: "right" }}>{myScore}:{theirScore}</span>
-            <span style={{ fontFamily: FM, fontSize: 12.5, fontWeight: 700, width: 44, textAlign: "right", color: h.delta >= 0 ? C.positive : C.negative }}>
+            <span style={{ fontFamily: FM, fontSize: 12, width: 48, textAlign: "right", whiteSpace: "nowrap" }}>{myScore}:{theirScore}</span>
+            <span style={{ fontFamily: FM, fontSize: 12.5, fontWeight: 700, width: 44, textAlign: "right", whiteSpace: "nowrap", color: h.delta >= 0 ? C.positive : C.negative }}>
               {h.delta > 0 ? "+" : ""}{h.delta}
             </span>
           </div>
         );
       })}
+      {total > limit && (
+        <button onClick={() => setAll((v) => !v)} style={{
+          display: "block", width: "100%", marginTop: 8, padding: "7px 0",
+          fontSize: 12, fontWeight: 600, color: C.action, background: "none",
+          border: `1px solid ${C.rule}`, borderRadius: 8, cursor: "pointer",
+        }}>
+          {all ? "Свернуть" : `Все матчи · ${total}`}
+        </button>
+      )}
     </div>
   );
 }
@@ -283,7 +312,14 @@ function PcrRow({ r, i, playersById, rows, provisional, refDate, period, snapsho
         </span>
         <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
           <Avatar player={p} size={26} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p ? fullName(p) : r.id}</span>
+          {/* В свёрнутой таблице длинное имя обрезается, чтобы строки держали
+              одну высоту. В раскрытой — показывается целиком: разбор читают
+              внимательно, и «Алекс…» там бесполезен. */}
+          <span style={open
+            ? { wordBreak: "break-word" }
+            : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {p ? fullName(p) : r.id}
+          </span>
         </span>
         {/* Под рейтингом — ширина коридора неопределённости. Именно она решает
             место в таблице, поэтому стоит рядом с числом, а не прячется

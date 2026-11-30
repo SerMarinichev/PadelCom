@@ -127,6 +127,20 @@ function nowISOServer() {
 // Снимок фиксирует, что рейтинг показывал НА МОМЕНТ завершения турнира.
 // Считает его сервер по той же модели, что и клиент: присланному клиентом
 // рейтингу доверять нельзя, а нужна здесь именно воспроизводимость.
+// ---- расписание Американо --------------------------------------------------
+// Американо строится ЦЕЛИКОМ при создании турнира: сетка известна заранее и от
+// результатов не зависит. Это и даёт гарантию «каждый с каждым в паре ровно
+// один раз» — прежняя пораундовая жеребьёвка её дать не могла, потому что
+// строила каждый раунд жадно, не зная будущих.
+//
+// Считает сервер, а не браузер: расписание должно быть одинаковым у всех и не
+// зависеть от того, с какого устройства создавали турнир.
+let americanoModulePromise = null;
+function loadAmericanoModule() {
+  if (!americanoModulePromise) americanoModulePromise = import("./americano.js");
+  return americanoModulePromise;
+}
+
 let pcrModulePromise = null;
 function loadPcrModule() {
   // pcr.js — ESM, server.js — CommonJS, поэтому только динамический import.
@@ -1403,6 +1417,31 @@ async function processTelegramUpdate(update, data) {
     const creator = creatorSession ? creatorSession.playerId : "admin";
     try {
       const body = await readJsonBody(req);
+      const wantFormat = body.format === "americano" ? "americano" : "mexicano";
+      const wantManual = body.manual === true;
+      const wantPlayers = Array.isArray(body.playerIds) ? body.playerIds : [];
+      const wantCourts = Number(body.courts) || 1;
+      const wantTarget = Number(body.targetRounds) > 0 ? Number(body.targetRounds) : null;
+
+      // Расписание готовится ДО записи в хранилище: если генерация почему-то
+      // не удалась, турнир всё равно создаётся — просто с пустыми раундами,
+      // как раньше, и организатор соберёт их вручную.
+      let schedule = { rounds: [], full: 0, method: null, report: null };
+      if (wantFormat === "americano" && !wantManual && wantPlayers.length >= 4) {
+        try {
+          const am = await loadAmericanoModule();
+          const built = am.buildAmericanoSchedule(wantPlayers, wantCourts, wantTarget);
+          schedule = {
+            rounds: built.rounds || [],
+            full: built.full || 0,
+            method: built.method || null,
+            report: am.scheduleReport(built.rounds || [], wantPlayers),
+          };
+        } catch (e) {
+          console.error(`[americano] расписание не построено: ${e && e.message}`);
+        }
+      }
+
       let created = null;
       await updateBlob((data) => {
         created = {
@@ -1410,8 +1449,8 @@ async function processTelegramUpdate(update, data) {
           name: body.name || "Mexicano",
           date: body.date || todayISOServer(),
           pointsPerMatch: Number(body.pointsPerMatch) || 24,
-          courts: Number(body.courts) || 1,
-          format: body.format === "americano" ? "americano" : "mexicano",
+          courts: wantCourts,
+          format: wantFormat,
           seeding: body.seeding === "1+3" ? "1+3" : "1+4",
           venueId: typeof body.venueId === "string" && body.venueId ? body.venueId : null,
           startTime: normalizeStartTime(body.startTime),
@@ -1420,9 +1459,15 @@ async function processTelegramUpdate(update, data) {
           // предлагал сформировать раунд алгоритмом там, где состав уже известен.
           manual: body.manual === true,
           targetRounds: Number(body.targetRounds) > 0 ? Number(body.targetRounds) : null,
-          playerIds: Array.isArray(body.playerIds) ? body.playerIds : [],
+          playerIds: wantPlayers,
           withdrawals: [],
-          rounds: [],
+          rounds: schedule.rounds,
+          // Признак, что сетка сгенерирована заранее и жеребьёвка по ходу
+          // турнира не нужна: интерфейс по нему прячет «Сформировать раунд».
+          scheduled: schedule.rounds.length > 0,
+          scheduleMethod: schedule.method,
+          scheduleFull: schedule.full,
+          scheduleReport: schedule.report,
           finished: false,
           createdAt: nowISOServer(),
           createdBy: creator,
@@ -1477,6 +1522,13 @@ async function processTelegramUpdate(update, data) {
           const next = {
             ...t, ...body, rounds, venueId, joins, startTime,
             manual: body.manual === undefined ? (t.manual === true) : body.manual === true,
+          // Признаки сгенерированного расписания ставит только создание турнира.
+          // Клиент их не меняет: иначе достаточно одного сохранения старой
+          // версией страницы, чтобы турнир «забыл», что сетка готова заранее.
+          scheduled: t.scheduled === true,
+          scheduleMethod: t.scheduleMethod || null,
+          scheduleFull: t.scheduleFull || 0,
+          scheduleReport: t.scheduleReport || null,
             id: t.id, createdAt: t.createdAt, createdBy: t.createdBy || null,
             updatedAt: nowISOServer(), updatedBy: editor,
           };

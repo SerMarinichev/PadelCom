@@ -337,7 +337,12 @@ function StandingsTable({ tournament, standings, playersById }) {
             <span style={{ width: 24, fontFamily: FONT_MONO, fontSize: 12.5, color: i === 0 && !out ? C.court : C.slateFaint, fontWeight: i === 0 && !out ? 700 : 400 }}>{i + 1}</span>
             <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
               <Avatar player={p} size={24} dim={out} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textDecoration: out ? "line-through" : "none" }}>
+              {/* Свёрнутая таблица держит строки одной высоты, раскрытая
+                  показывает имя целиком — разбор читают внимательно. */}
+              <span style={{
+                textDecoration: out ? "line-through" : "none",
+                ...(isOpen ? { wordBreak: "break-word" } : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+              }}>
                 {p ? fullName(p) : "—"}
               </span>
               {out && <span title={reasonOf(r.id) || "выбыл"} style={{ fontSize: 10, color: C.rust, border: `1px solid ${C.rust}`, borderRadius: 999, padding: "0 6px", flex: "0 0 auto" }}>выбыл</span>}
@@ -389,31 +394,34 @@ function StandingsTable({ tournament, standings, playersById }) {
                     <div style={{ fontSize: 10, fontFamily: FONT_MONO, color: e.played ? C.ink : C.slateFaint, marginTop: 2 }}>
                       {e.played ? `${e.my}:${e.their}` : (e.rested ? "—" : "·")}
                     </div>
-                    <div style={{ fontSize: 9.5, color: C.slateFaint }}>р.{e.round}</div>
+                    <div style={{ fontSize: 9.5, color: C.slateFaint }}>{e.round}</div>
                   </div>
                 ))}
               </div>
 
               <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>Матчи</div>
+              {/* Показываются ВСЕ раунды игрока, без ограничения: разбор нужен
+                  целиком, иначе по нему нельзя сверить итог таблицы.
+                  Номер раунда убран — строки и так идут по порядку, а место
+                  отдано именам, которые раньше обрезались. */}
               {br.entries.map((e, k) => (
-                <div key={k} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, padding: "5px 0", borderTop: k ? `1px solid ${C.rule}` : "none" }}>
-                  <span style={{ width: 28, fontFamily: FONT_MONO, fontSize: 11, color: C.slateFaint }}>р.{e.round}</span>
+                <div key={k} style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12.5, padding: "5px 0", borderTop: k ? `1px solid ${C.rule}` : "none" }}>
                   <span style={{ flex: 1, minWidth: 0 }}>
                     {e.rested ? (
                       <span style={{ color: C.rust }}>отдыхал</span>
                     ) : (
-                      <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <span style={{ display: "block", wordBreak: "break-word" }}>
                         {e.partner ? `с ${nameOf(e.partner)}` : "один"} против {(e.opponents || []).map(nameOf).join(" / ")}
                       </span>
                     )}
                   </span>
                   {!e.rested && (
                     <>
-                      <span style={{ fontFamily: FONT_MONO, fontSize: 12.5, width: 50, textAlign: "right", fontWeight: e.played && e.my > e.their ? 700 : 400 }}>
+                      <span style={{ fontFamily: FONT_MONO, fontSize: 12.5, width: 50, textAlign: "right", whiteSpace: "nowrap", fontWeight: e.played && e.my > e.their ? 700 : 400 }}>
                         {e.played ? `${e.my}:${e.their}` : "—"}
                       </span>
-                      <span title="Накопленные очки после этого раунда" style={{ fontFamily: FONT_MONO, fontSize: 11, width: 68, textAlign: "right", color: C.slateFaint, whiteSpace: "nowrap" }}>
-                        {e.played ? `итого ${e.scored}` : ""}
+                      <span title="Накопленные очки после этого раунда" style={{ fontFamily: FONT_MONO, fontSize: 11, width: 46, textAlign: "right", color: C.slateFaint, whiteSpace: "nowrap" }}>
+                        {e.played ? `= ${e.scored}` : ""}
                       </span>
                     </>
                   )}
@@ -904,6 +912,24 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
         Раунды {local.rounds.length > 0 && <span style={{ color: C.slateFaint }}>· {local.rounds.length}</span>}
       </h3>
 
+      {/* Что именно гарантирует сетка — считано из неё самой при создании,
+          а не заявлено. Организатору это видно до первого матча. */}
+      {local.scheduled && local.scheduleReport && (
+        <div style={{ background: C.card, border: `1px solid ${C.rule}`, borderRadius: 12, padding: "12px 14px", marginBottom: 12, fontSize: 12.5, color: C.slate, lineHeight: 1.5 }}>
+          <b style={{ color: C.ink }}>Расписание составлено заранее, на весь турнир.</b>{" "}
+          Составы не зависят от результатов, поэтому пары не повторяются.
+          <div style={{ marginTop: 6, fontFamily: FONT_MONO, fontSize: 11.5, color: C.slateFaint }}>
+            {local.scheduleReport.rounds} раундов ·
+            пар {local.scheduleReport.partnerPairs} из {local.scheduleReport.possiblePairs},
+            повторов {local.scheduleReport.partnerRepeats} ·
+            с каждым соперником {local.scheduleReport.opponentMin === local.scheduleReport.opponentMax
+              ? `по ${local.scheduleReport.opponentMax}`
+              : `${local.scheduleReport.opponentMin}–${local.scheduleReport.opponentMax}`} раз
+            {local.scheduleReport.sitMax > 0 && ` · отдых ${local.scheduleReport.sitMin}–${local.scheduleReport.sitMax}`}
+          </div>
+        </div>
+      )}
+
       {local.rounds.length === 0 && (
         <div style={{ background: C.card, border: `1px dashed ${C.rule}`, borderRadius: 12, padding: 22, textAlign: "center", fontSize: 13.5, color: C.slateFaint, marginBottom: 12 }}>
           {local.manual
@@ -943,7 +969,11 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
               + Раунд вручную
             </button>
           )}
-          {!local.finished && (
+          {/* У Американо сетка построена заранее и целиком, поэтому жеребьёвка
+              по ходу турнира не нужна: добавленный раунд сломал бы гарантию
+              «каждый с каждым в паре ровно один раз». Кнопка остаётся только
+              там, где раунды действительно строятся по ходу. */}
+          {!local.finished && !local.scheduled && (
             <button onClick={nextRound} disabled={busy || !lastComplete || tooFewActive}
               title={tooFewActive ? "В игре осталось меньше четырёх" : (!lastComplete ? "Сначала введите счёт всех матчей" : "")}
               style={{ ...btn(reachedTarget ? C.slate : C.court), opacity: busy || !lastComplete || tooFewActive ? 0.45 : 1 }}>
