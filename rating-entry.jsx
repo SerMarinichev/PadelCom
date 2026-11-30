@@ -5,7 +5,7 @@ import {
   QUESTIONNAIRE, scoreQuestionnaire, computePCR, weeklySeries, ntrpRows,
   recentChange, changeFromSnapshots, idleDays, PERIODS, headToHead, ratedRows, calibrationReport,
   MIN_RATED_GAMES, INITIAL_WEIGHT, SCALE_MAX, ELO_BASE,
-  splitByActivity, activityStandings, K_CONF,
+  splitByActivity, activityStandings, K_CONF, RD_MIN,
   IDLE_INACTIVE_DAYS, IDLE_ARCHIVE_DAYS, STATUS_ACTIVE, STATUS_INACTIVE,
 } from "./pcr.js";
 
@@ -321,15 +321,9 @@ function PcrRow({ r, i, playersById, rows, provisional, refDate, period, snapsho
             {p ? fullName(p) : r.id}
           </span>
         </span>
-        {/* Под рейтингом — ширина коридора неопределённости. Именно она решает
-            место в таблице, поэтому стоит рядом с числом, а не прячется
-            в раскрытой строке: видно, почему игрок с восемью матчами ниже. */}
-        <span style={{ width: 56, textAlign: "right", lineHeight: 1.15 }}>
-          <span style={{ display: "block", fontFamily: FM, fontWeight: 700, fontSize: 15, color: provisional ? C.slateFaint : C.violet }}>{r.elo}</span>
-          <span title={`Неопределённость оценки ±${r.rdNow}. Место в таблице считается по ${r.elo} − ${K_CONF}×${r.rdNow} = ${r.conservative}.`}
-            style={{ display: "block", fontFamily: FM, fontSize: 10, color: r.rdNow > 120 ? C.rust : C.slateFaint }}>
-            ±{r.rdNow}
-          </span>
+        <span title={`Коридор ±${r.rdNow}, место в таблице по ${r.conservative}. Подробности — в раскрытой строке.`}
+          style={{ width: 56, textAlign: "right", fontFamily: FM, fontWeight: 700, fontSize: 15, color: provisional ? C.slateFaint : C.violet }}>
+          {r.elo}
         </span>
         <span style={{ width: 56, textAlign: "right", fontFamily: FM, fontSize: 12 }}>
           {recent && recent.delta !== 0 && (
@@ -346,8 +340,6 @@ function PcrRow({ r, i, playersById, rows, provisional, refDate, period, snapsho
             </span>
           )}
         </span>
-        <span style={{ width: 44, textAlign: "right", fontFamily: FM, fontSize: 12, color: C.slate }}>{r.rating.toFixed(1)}</span>
-        <span style={{ width: 38, textAlign: "right", fontFamily: FM, fontSize: 12, color: C.slateFaint }}>{r.games}</span>
       </div>
 
       {open && (
@@ -356,14 +348,23 @@ function PcrRow({ r, i, playersById, rows, provisional, refDate, period, snapsho
             Рейтинг <b style={{ color: C.violet }}>{r.elo}</b> (уровень {r.rating.toFixed(2)}) · старт {r.startElo} из источника «{r.initialSource}»
             {r.change !== 0 && <> · {r.change > 0 ? "рост" : "снижение"} на {Math.abs(r.change)} очков</>}
             <br />
-            Сыграно {r.games} — {r.wins} побед, {r.losses} поражений, доля очков {r.pointShare != null ? Math.round(r.pointShare * 100) + "%" : "—"} · надёжность {Math.round(r.reliability * 100)}%
+            Сыграно <b>{r.games}</b> — {r.wins} побед, {r.losses} поражений, доля очков {r.pointShare != null ? Math.round(r.pointShare * 100) + "%" : "—"}
             <br />
+            {/* Раньше здесь стояло «2×147» без пояснения, и было непонятно,
+                откуда берутся цифры. Теперь обе названы до того, как встретятся
+                в формуле, и сказано, чем каждая определяется. */}
             <span style={{ color: C.slate }}>
-              Место в таблице: <b>{r.elo}</b> − {K_CONF}×<b>{r.rdNow}</b> = <b>{r.conservative}</b>.
-              Из рейтинга вычитается неопределённость оценки, поэтому тот, про кого данных мало,
-              стоит ниже при равном рейтинге. У набравших матчи неопределённость одинакова,
-              и между собой они не сдвигаются.
-              {r.rdNow > 120 && <> Чтобы коридор сузился, нужны матчи: каждый сыгранный уменьшает его.</>}
+              <b>Точность оценки: ±{r.rdNow}</b> (надёжность {Math.round(r.reliability * 100)}%).
+              Это не разброс результатов, а то, насколько система уверена в самом рейтинге:
+              настоящая сила лежит где-то в пределах {r.elo - r.rdNow}…{r.elo + r.rdNow}.
+              Коридор сужается с каждым сыгранным матчем — минимум {RD_MIN} у тех, кто играет
+              постоянно{r.rdNow > RD_MIN + 20 ? `, а у вас пока ${r.rdNow}` : ""} — и расширяется за время простоя.
+              <br />
+              <b>Место в таблице: {r.elo} − 2 × {r.rdNow} = {r.conservative}.</b>{" "}
+              Здесь <b>{r.rdNow}</b> — тот самый коридор, а двойка — насколько осторожно
+              он учитывается (так же ранжирует TrueSkill). Смысл: при равном рейтинге ниже
+              стоит тот, про кого система знает меньше. На тех, кто матчи уже набрал, это
+              не влияет — коридор у них одинаковый и вычитается одинаково.
             </span>
             {recent && recent.idle && (
               <><br /><span style={{ color: C.slateFaint }}>
@@ -413,13 +414,14 @@ function PcrTable({ rows, playersById, snapshots = [] }) {
     return rc && !rc.idle;
   }).length;
 
+  // В строке только имя, рейтинг и изменение. Уровень, число матчей и ширина
+  // коридора ушли в раскрытую часть: на телефоне шесть колонок отнимали у имени
+  // столько места, что «Егор А.» переносился на две строки.
   const head = (
     <div style={headRow}>
       <span style={{ width: 26 }}>#</span><span style={{ flex: 1 }}>Игрок</span>
       <span style={{ width: 56, textAlign: "right" }}>Рейтинг</span>
       <span style={{ width: 56, textAlign: "right" }}>{SHORT[period.key]}</span>
-      <span style={{ width: 44, textAlign: "right" }}>Ур.</span>
-      <span style={{ width: 38, textAlign: "right" }}>Игр</span>
     </div>
   );
 
@@ -446,10 +448,10 @@ function PcrTable({ rows, playersById, snapshots = [] }) {
         столько, насколько результат разошёлся с ожидаемым. Поэтому победа с меньшим счётом, чем
         ожидался, снижает рейтинг, а достойное поражение — повышает.
         <br /><br />
-        <b>Место в таблице ≠ рейтинг.</b> Под каждым рейтингом стоит ширина коридора
-        неопределённости (<span style={{ fontFamily: FM }}>±{" "}число</span>). Порядок
-        строится по величине «рейтинг − {K_CONF}×коридор», поэтому игрок с одним турниром не
+        <b>Место в таблице ≠ рейтинг.</b> Порядок строится не по самому рейтингу, а по величине
+        «рейтинг − {K_CONF}×коридор неопределённости», поэтому игрок с одним турниром не
         возглавляет список, пока не наберёт матчей. На тех, кто матчи уже набрал, это не влияет.
+        Нажмите на строку — в разборе показан этот расчёт с вашими числами.
         <br />
         <button onClick={() => setShowHelp((v) => !v)} style={{
           marginTop: 8, fontSize: 12, color: C.action, background: "none", border: "none",
