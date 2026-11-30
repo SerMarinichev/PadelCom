@@ -73,7 +73,7 @@ export const levelToElo = (level) => ELO_BASE + (level - DEFAULT_LEVEL) * ELO_PE
 const SHARE_SPREAD = 1000;   // 300 очков разницы → ~0.67 доли очков
 const K_BASE = 300;          // очков Elo на единицу ошибки доли, при RD = RD_REF
 const RD_REF = 150;
-const RD_MIN = 70;
+export const RD_MIN = 70;
 const RD_MAX = 350;
 const RD_START_QUESTIONNAIRE = 200;  // анкета заполнена — старт точнее
 const RD_START_SELF = 280;           // только саморейтинг NTRP
