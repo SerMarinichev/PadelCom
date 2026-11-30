@@ -727,12 +727,13 @@ const TABS = [
 // Отдельный список, отвечающий на вопрос «кто больше играет и набирает».
 // В рейтинг это намеренно не входит: рейтинг оценивает силу, и частота игр
 // не должна его двигать. Но вопрос законный, поэтому у него своя таблица.
+// Короткая подпись — для шапки колонки: «3 МЕСЯЦА» в 56 пикселей не влезает.
 const ACTIVITY_PERIODS = [
-  ["month", "30 дней", 30], ["quarter", "3 месяца", 90],
-  ["season", "Сезон", 365], ["all", "Всё время", null],
+  ["month", "30 дней", 30, "30 дн."], ["quarter", "3 месяца", 90, "3 мес."],
+  ["season", "Сезон", 365, "сезон"], ["all", "Всё время", null, "всего"],
 ];
 
-function ActivityTable({ rows, playersById }) {
+function ActivityTable({ rows, playersById, snapshots = [] }) {
   const [periodKey, setPeriodKey] = useState("month");
   const entry = ACTIVITY_PERIODS.find((p) => p[0] === periodKey) || ACTIVITY_PERIODS[0];
   const refDate = rows.lastGameDate ? new Date(rows.lastGameDate) : new Date();
@@ -740,6 +741,13 @@ function ActivityTable({ rows, playersById }) {
     () => activityStandings(rows, entry[2], refDate),
     [rows, entry[2]],
   );
+  // Строки рейтинга по id — чтобы показать в этом списке ту же оценку, что и
+  // на вкладке PC Rating, а не считать её заново.
+  const byId = useMemo(() => {
+    const m = {};
+    rows.forEach((r) => { m[r.id] = r; });
+    return m;
+  }, [rows]);
 
   return (
     <>
@@ -773,34 +781,91 @@ function ActivityTable({ rows, playersById }) {
         </div>
       ) : (
         <div style={panel}>
+          {/* В строке — рейтинг и его изменение за тот же период, что выбран
+              кнопками. Турниры, матчи, очки и доля ушли в раскрытие: шесть
+              колонок не оставляли места имени, и оно обрезалось до «Ру…». */}
           <div style={headRow}>
             <span style={{ width: 26 }}>#</span><span style={{ flex: 1 }}>Игрок</span>
-            <span style={{ width: 46, textAlign: "right" }}>Турн.</span>
-            <span style={{ width: 46, textAlign: "right" }}>Матчи</span>
-            <span style={{ width: 52, textAlign: "right" }}>Очки</span>
-            <span style={{ width: 46, textAlign: "right" }}>Доля</span>
+            <span style={{ width: 56, textAlign: "right" }}>Рейтинг</span>
+            <span style={{ width: 56, textAlign: "right" }}>{entry[3]}</span>
           </div>
-          {standings.map((a, i) => {
-            const p = playersById[a.id];
-            return (
-              <div key={a.id} style={{ display: "flex", alignItems: "center", padding: "10px 13px", borderTop: `1px solid ${C.rule}`, background: i === 0 ? "#F2F8F5" : C.card }}>
-                <span style={{ width: 26, fontFamily: FM, fontSize: 12.5, fontWeight: i < 3 ? 700 : 400, color: i < 3 ? MEDAL[i] : C.slateFaint }}>{i + 1}</span>
-                <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
-                  <Avatar player={p} size={26} />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p ? fullName(p) : a.id}</span>
-                </span>
-                <span style={{ width: 46, textAlign: "right", fontFamily: FM, fontSize: 12.5 }}>{a.tournaments}</span>
-                <span style={{ width: 46, textAlign: "right", fontFamily: FM, fontSize: 12.5, fontWeight: 700 }}>{a.matches}</span>
-                <span style={{ width: 52, textAlign: "right", fontFamily: FM, fontSize: 12.5, color: C.court }}>{a.pointsFor}</span>
-                <span style={{ width: 46, textAlign: "right", fontFamily: FM, fontSize: 12, color: C.slate }}>
-                  {a.share != null ? Math.round(a.share * 100) + "%" : "—"}
-                </span>
-              </div>
-            );
-          })}
+          {standings.map((a, i) => (
+            <ActivityRow key={a.id} a={a} i={i} row={byId[a.id]} playersById={playersById}
+              days={entry[2]} refDate={refDate} periodLabel={entry[1]} snapshots={snapshots} />
+          ))}
         </div>
       )}
     </>
+  );
+}
+
+// Строка зачёта по активности. Рейтинг берётся из той же модели, что и на
+// вкладке PC Rating, поэтому два списка не могут разойтись: отличается только
+// порядок — здесь по числу сыгранных матчей, там по силе.
+function ActivityRow({ a, i, row, playersById, days, refDate, periodLabel, snapshots }) {
+  const [open, setOpen] = useState(false);
+  const p = playersById[a.id];
+  // Изменение за выбранный период. «Всё время» — это рост от стартовой оценки,
+  // у него нет окна, поэтому берётся общее изменение строки.
+  const live = row && days ? recentChange(row, days, refDate) : null;
+  const snap = row && days ? changeFromSnapshots(snapshots, a.id, row.elo, days, refDate) : null;
+  const delta = !row ? null
+    : days ? ((snap && live && !live.idle) ? snap.delta : (live ? live.delta : null))
+      : row.change;
+  const noGames = !!(live && live.idle);
+
+  return (
+    <div>
+      <div onClick={() => setOpen((v) => !v)} style={{ display: "flex", alignItems: "center", padding: "10px 13px", borderTop: `1px solid ${C.rule}`, cursor: "pointer", background: open ? C.paperDim : (i === 0 ? "#F2F8F5" : C.card) }}>
+        <span style={{ width: 26, fontFamily: FM, fontSize: 12.5, fontWeight: i < 3 ? 700 : 400, color: i < 3 ? MEDAL[i] : C.slateFaint }}>{i + 1}</span>
+        <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
+          <Avatar player={p} size={26} />
+          <span style={open ? { wordBreak: "break-word" } : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {p ? fullName(p) : a.id}
+          </span>
+        </span>
+        <span style={{ width: 56, textAlign: "right", fontFamily: FM, fontWeight: 700, fontSize: 15, color: row ? C.violet : C.slateFaint }}>
+          {row ? row.elo : "—"}
+        </span>
+        <span style={{ width: 56, textAlign: "right", fontFamily: FM, fontSize: 12 }}>
+          {noGames && <span style={{ color: C.slateFaint, fontSize: 11 }}>нет игр</span>}
+          {!noGames && delta != null && delta !== 0 && (
+            <span style={{ color: delta > 0 ? C.positive : C.negative }}>{delta > 0 ? "▲" : "▼"}{Math.abs(delta)}</span>
+          )}
+          {!noGames && delta === 0 && <span style={{ color: C.slateFaint }}>0</span>}
+        </span>
+      </div>
+
+      {open && (
+        <div style={{ padding: "12px 13px 14px", background: C.paperDim, borderTop: `1px solid ${C.rule}`, fontSize: 12.5, color: C.slate, lineHeight: 1.6 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 14, marginBottom: 10 }}>
+            <Stat label="Турниров" value={a.tournaments} />
+            <Stat label="Матчей" value={a.matches} />
+            <Stat label="Побед" value={`${a.wins}–${a.losses}`} />
+            <Stat label="Забито" value={a.pointsFor} accent={C.court} />
+            <Stat label="Пропущено" value={a.pointsAgainst} />
+            <Stat label="Разница" value={(a.diff > 0 ? "+" : "") + a.diff} accent={a.diff >= 0 ? C.positive : C.negative} />
+            <Stat label="За игру" value={a.perGame.toFixed(1)} />
+            <Stat label="Доля очков" value={a.share != null ? Math.round(a.share * 100) + "%" : "—"} />
+          </div>
+          <span style={{ color: C.slateFaint }}>
+            Всё за период «{periodLabel.toLowerCase()}». Место в этом списке определяется
+            числом сыгранных матчей, а не силой: обыграть новичка и обыграть сильнейшую пару
+            стоит здесь одинаково. Рейтинг в строке — из вкладки PC Rating, он к порядку
+            этого списка отношения не имеет.
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Stat({ label, value, accent }) {
+  return (
+    <span style={{ minWidth: 64 }}>
+      <span style={{ display: "block", fontSize: 10, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em" }}>{label}</span>
+      <span style={{ display: "block", fontFamily: FM, fontSize: 14, fontWeight: 700, color: accent || C.ink }}>{value}</span>
+    </span>
   );
 }
 
@@ -895,7 +960,7 @@ function App() {
         )}
 
         {tab === "activity" && (
-          pcrRows ? <ActivityTable rows={pcrRows} playersById={playersById} />
+          pcrRows ? <ActivityTable rows={pcrRows} playersById={playersById} snapshots={data.ratingSnapshots || []} />
             : <div style={{ ...panel, padding: 24, textAlign: "center", color: C.slateFaint }}>Нет данных.</div>
         )}
 

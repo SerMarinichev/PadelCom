@@ -439,7 +439,7 @@ function StandingsTable({ tournament, standings, playersById }) {
 // ============================================================================
 // One round
 // ============================================================================
-function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatch, onScore, canEnter, canEditSaved, pcrElo }) {
+function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatch, onScore, canEnter, canEditSaved, pcrElo, defaultOpen }) {
   const nameOf = (id) => (playersById[id] ? fullName(playersById[id]) : "—");
   // Ожидаемая доля очков для пары — до ввода счёта. Рейтинг пары это среднее
   // партнёров; ровно от этой величины модель потом считает сдвиг. Пока
@@ -455,17 +455,44 @@ function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatc
     const target = Number(pointsPerMatch) || 24;
     return { share, target, points: Math.round(share * target) };
   };
+  // Сколько результатов уже записано НА СЕРВЕРЕ. Считается по savedMatches,
+  // а не по полям ввода: иначе набранная, но не сохранённая цифра сразу
+  // увеличивала бы счётчик, и заголовок обещал бы больше, чем сохранено.
+  const total = (round.matches || []).length;
+  const entered = (savedMatches || []).filter(
+    (m) => m && m.score1 !== null && m.score1 !== undefined && m.score2 !== null && m.score2 !== undefined,
+  ).length;
+  const complete = total > 0 && entered === total;
+
+  // Готовое расписание Американо — это 15 раундов на одном экране. Свёрнутые
+  // в аккордеон, они дают оглавление турнира; раскрыт по умолчанию только
+  // ТЕКУЩИЙ раунд, то есть первый незаполненный. Раскрывать все незаполненные
+  // бессмысленно: у только что созданного турнира это снова будет стена.
+  const [open, setOpen] = useState(!!defaultOpen);
+
   return (
-    <div style={{ background: C.card, border: `1px solid ${C.rule}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
-      <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 10 }}>
+    <div style={{ background: C.card, border: `1px solid ${open ? C.court : C.rule}`, borderRadius: 12, marginBottom: 10, overflow: "hidden" }}>
+      <div onClick={() => setOpen((v) => !v)} style={{
+        display: "flex", alignItems: "center", gap: 8, padding: "11px 14px", cursor: "pointer",
+        background: open ? "#F2F8F5" : C.paperDim,
+      }}>
+        <span style={{ fontFamily: FONT_MONO, fontSize: 13, color: C.slateFaint, width: 12 }}>{open ? "−" : "+"}</span>
         <span style={{ fontFamily: FONT_DISPLAY, fontWeight: 700, fontSize: 14 }}>Раунд {roundIndex + 1}</span>
+        <span style={{ fontSize: 12, color: complete ? C.court : C.slate }}>
+          (введено {entered} из {total} {total === 1 ? "матча" : "матчей"})
+        </span>
         {round.manual && (
           <span style={{ fontSize: 10.5, color: C.action, border: `1px solid ${C.action}`, borderRadius: 999, padding: "0 7px" }}>вручную</span>
         )}
-        {fmtDateTime(round.createdAt) && (
-          <span style={{ fontSize: 11, color: C.slateFaint }}>{round.manual ? "внесён" : "сформирован"} {fmtDateTime(round.createdAt)}</span>
-        )}
       </div>
+
+      {open && (
+      <div style={{ padding: 14, borderTop: `1px solid ${C.rule}` }}>
+      {fmtDateTime(round.createdAt) && (
+        <div style={{ fontSize: 11, color: C.slateFaint, marginBottom: 10 }}>
+          {round.manual ? "внесён" : "сформирован"} {fmtDateTime(round.createdAt)}
+        </div>
+      )}
       {round.matches.map((m, mi) => {
         const filled = m.score1 !== null && m.score1 !== undefined && m.score2 !== null && m.score2 !== undefined;
         // «Записан» — это то, что лежит на сервере, а не то, что набрано в полях
@@ -541,6 +568,8 @@ function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatc
         <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${C.rule}`, fontSize: 11.5, color: C.slateFaint }}>
           Отдыхают: {round.sitting.map(nameOf).join(", ")}
         </div>
+      )}
+      </div>
       )}
     </div>
   );
@@ -708,6 +737,11 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
   const lastComplete = !lastRound || lastRound.matches.every((m) => m.score1 !== null && m.score1 !== undefined && m.score2 !== null && m.score2 !== undefined);
   const reachedTarget = local.targetRounds ? local.rounds.length >= local.targetRounds : false;
   const tooFewActive = active.length < 4;
+  // Текущий раунд — первый, где записан не весь счёт. Он и раскрывается:
+  // остальные свёрнуты и работают оглавлением турнира. Считается по
+  // сохранённому состоянию, а не по полям ввода.
+  const currentRound = (tournament.rounds || []).findIndex((rd) =>
+    (rd.matches || []).some((m) => m.score1 === null || m.score1 === undefined || m.score2 === null || m.score2 === undefined));
 
   const persist = async (next) => {
     setLocal(next); setBusy(true); setMsg("");
@@ -942,6 +976,7 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
         <RoundCard key={i} round={r} roundIndex={i} playersById={playersById}
           savedMatches={((tournament.rounds || [])[i] || {}).matches || []}
           pointsPerMatch={local.pointsPerMatch} onScore={onScore} pcrElo={pcrElo}
+          defaultOpen={i === currentRound}
           canEnter={canEdit && !local.finished} canEditSaved={isAdmin} />
       ))}
 
