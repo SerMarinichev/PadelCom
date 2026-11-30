@@ -3,8 +3,10 @@ import { createRoot } from "react-dom/client";
 import { buildRating, explainRow, MIN_GAMES_RELIABLE } from "./rating.js";
 import {
   QUESTIONNAIRE, scoreQuestionnaire, computePCR, weeklySeries, ntrpRows,
-  recentChange, idleDays, PERIODS, headToHead, ratedRows, calibrationReport,
+  recentChange, changeFromSnapshots, idleDays, PERIODS, headToHead, ratedRows, calibrationReport,
   MIN_RATED_GAMES, INITIAL_WEIGHT, SCALE_MAX, ELO_BASE,
+  splitByActivity, activityStandings, K_CONF,
+  IDLE_INACTIVE_DAYS, IDLE_ARCHIVE_DAYS, STATUS_ACTIVE, STATUS_INACTIVE,
 } from "./pcr.js";
 
 const C = {
@@ -199,26 +201,38 @@ function WeeklyBars({ series }) {
 }
 
 // Кто с кем и против кого — именно на этих встречах рейтинг и построен.
+// Список сворачивается только ради первого взгляда; «и ещё N» — кнопка,
+// а не сообщение: за ней стоят те же данные, прятать их незачем.
 function H2HList({ title, entries, playersById, limit = 6 }) {
+  const [all, setAll] = useState(false);
   if (!entries.length) return null;
+  const shown = all ? entries : entries.slice(0, limit);
   return (
     <div style={{ flex: "1 1 220px", minWidth: 0 }}>
       <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>{title}</div>
-      {entries.slice(0, limit).map((e) => {
+      {shown.map((e) => {
         const p = playersById[e.id];
         const share = e.pointsFor + e.pointsAgainst ? e.pointsFor / (e.pointsFor + e.pointsAgainst) : 0.5;
         return (
-          <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5, padding: "3px 0" }}>
+          <div key={e.id} style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 12.5, padding: "3px 0" }}>
             <Avatar player={p} size={20} />
-            <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p ? fullName(p) : e.id}</span>
-            <span style={{ fontFamily: FM, fontSize: 11.5, color: C.slateFaint }}>{e.wins}–{e.games - e.wins}</span>
+            {/* Имя не обрезаем: при нехватке ширины оно переносится. */}
+            <span style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>{p ? fullName(p) : e.id}</span>
+            <span style={{ fontFamily: FM, fontSize: 11.5, color: C.slateFaint, whiteSpace: "nowrap" }}>{e.wins}–{e.games - e.wins}</span>
             <span style={{ fontFamily: FM, fontSize: 11.5, width: 42, textAlign: "right", color: share >= 0.5 ? C.positive : C.negative }}>
               {Math.round(share * 100)}%
             </span>
           </div>
         );
       })}
-      {entries.length > limit && <div style={{ fontSize: 11, color: C.slateFaint, marginTop: 3 }}>и ещё {entries.length - limit}</div>}
+      {entries.length > limit && (
+        <button onClick={() => setAll((v) => !v)} style={{
+          fontSize: 11, color: C.action, background: "none", border: "none", padding: "4px 0 0",
+          cursor: "pointer", textDecoration: "underline",
+        }}>
+          {all ? "свернуть" : `показать все ${entries.length}`}
+        </button>
+      )}
     </div>
   );
 }
@@ -226,12 +240,18 @@ function H2HList({ title, entries, playersById, limit = 6 }) {
 // Последние матчи с вкладом каждого в рейтинг — чтобы на вопрос «почему у меня
 // столько» можно было ответить матчем, а не формулой.
 function ContributionList({ row, playersById, limit = 8 }) {
-  const items = row.history.slice(-limit).reverse();
+  const [all, setAll] = useState(false);
+  const total = (row.history || []).length;
+  // Свёрнуто — последние матчи, развёрнуто — вся история игрока: именно по ней
+  // и считается рейтинг, поэтому полный список должен быть доступен.
+  const items = (all ? [...row.history] : row.history.slice(-limit)).reverse();
   if (!items.length) return null;
   const nameOf = (id) => (playersById[id] ? fullName(playersById[id]) : id);
   return (
     <div style={{ marginTop: 12 }}>
-      <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>Последние матчи</div>
+      <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>
+        {all ? `Все матчи · ${total}` : "Последние матчи"}
+      </div>
       {items.map((h, i) => {
         const g = h.game;
         const mine = g.sideA.includes(row.id) ? g.sideA : g.sideB;
@@ -240,32 +260,49 @@ function ContributionList({ row, playersById, limit = 8 }) {
         const theirScore = g.sideA.includes(row.id) ? g.scoreB : g.scoreA;
         const partner = mine.find((id) => id !== row.id);
         return (
-          <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, padding: "5px 0", borderTop: i ? `1px solid ${C.rule}` : "none" }}>
+          <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12, padding: "5px 0", borderTop: i ? `1px solid ${C.rule}` : "none" }}>
             <span style={{ flex: 1, minWidth: 0 }}>
-              <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {/* Имена целиком, с переносом: обрезанная фамилия соперника
+                  делает строку бесполезной именно там, где её и читают. */}
+              <span style={{ display: "block", wordBreak: "break-word" }}>
                 {partner ? `с ${nameOf(partner)}` : "в одиночку"} против {theirs.map(nameOf).join(" / ")}
               </span>
               <span style={{ display: "block", fontSize: 10.5, color: C.slateFaint }}>
                 {g.date} · {g.label} · ожидалось {Math.round(h.expected * 100)}%, вышло {Math.round(h.share * 100)}%
               </span>
             </span>
-            <span style={{ fontFamily: FM, fontSize: 12, width: 48, textAlign: "right" }}>{myScore}:{theirScore}</span>
-            <span style={{ fontFamily: FM, fontSize: 12.5, fontWeight: 700, width: 44, textAlign: "right", color: h.delta >= 0 ? C.positive : C.negative }}>
+            <span style={{ fontFamily: FM, fontSize: 12, width: 48, textAlign: "right", whiteSpace: "nowrap" }}>{myScore}:{theirScore}</span>
+            <span style={{ fontFamily: FM, fontSize: 12.5, fontWeight: 700, width: 44, textAlign: "right", whiteSpace: "nowrap", color: h.delta >= 0 ? C.positive : C.negative }}>
               {h.delta > 0 ? "+" : ""}{h.delta}
             </span>
           </div>
         );
       })}
+      {total > limit && (
+        <button onClick={() => setAll((v) => !v)} style={{
+          display: "block", width: "100%", marginTop: 8, padding: "7px 0",
+          fontSize: 12, fontWeight: 600, color: C.action, background: "none",
+          border: `1px solid ${C.rule}`, borderRadius: 8, cursor: "pointer",
+        }}>
+          {all ? "Свернуть" : `Все матчи · ${total}`}
+        </button>
+      )}
     </div>
   );
 }
 
-function PcrRow({ r, i, playersById, rows, provisional, refDate, period }) {
+function PcrRow({ r, i, playersById, rows, provisional, refDate, period, snapshots }) {
   const [open, setOpen] = useState(false);
   const p = playersById[r.id];
   const series = open ? weeklySeries(r) : [];
   const h2h = open ? headToHead(rows, r.id) : { partners: [], opponents: [] };
-  const recent = recentChange(r, period.days, refDate);
+  const live = recentChange(r, period.days, refDate);
+  // Если по этому окну есть зафиксированный снимок — берём разницу с ним.
+  // Пересчитанная дельта «плывёт» задним числом, снимок не плывёт.
+  const fromSnap = changeFromSnapshots(snapshots, r.id, r.elo, period.days, refDate);
+  const recent = fromSnap && live && !live.idle
+    ? { ...live, delta: fromSnap.delta, snapshot: true, from: fromSnap.from }
+    : live;
   const idle = idleDays(r, refDate);
   return (
     <div>
@@ -275,12 +312,29 @@ function PcrRow({ r, i, playersById, rows, provisional, refDate, period }) {
         </span>
         <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
           <Avatar player={p} size={26} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p ? fullName(p) : r.id}</span>
+          {/* В свёрнутой таблице длинное имя обрезается, чтобы строки держали
+              одну высоту. В раскрытой — показывается целиком: разбор читают
+              внимательно, и «Алекс…» там бесполезен. */}
+          <span style={open
+            ? { wordBreak: "break-word" }
+            : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {p ? fullName(p) : r.id}
+          </span>
         </span>
-        <span style={{ width: 56, textAlign: "right", fontFamily: FM, fontWeight: 700, fontSize: 15, color: provisional ? C.slateFaint : C.violet }}>{r.elo}</span>
+        {/* Под рейтингом — ширина коридора неопределённости. Именно она решает
+            место в таблице, поэтому стоит рядом с числом, а не прячется
+            в раскрытой строке: видно, почему игрок с восемью матчами ниже. */}
+        <span style={{ width: 56, textAlign: "right", lineHeight: 1.15 }}>
+          <span style={{ display: "block", fontFamily: FM, fontWeight: 700, fontSize: 15, color: provisional ? C.slateFaint : C.violet }}>{r.elo}</span>
+          <span title={`Неопределённость оценки ±${r.rdNow}. Место в таблице считается по ${r.elo} − ${K_CONF}×${r.rdNow} = ${r.conservative}.`}
+            style={{ display: "block", fontFamily: FM, fontSize: 10, color: r.rdNow > 120 ? C.rust : C.slateFaint }}>
+            ±{r.rdNow}
+          </span>
+        </span>
         <span style={{ width: 56, textAlign: "right", fontFamily: FM, fontSize: 12 }}>
           {recent && recent.delta !== 0 && (
-            <span style={{ color: recent.delta > 0 ? C.positive : C.negative }}>{recent.delta > 0 ? "▲" : "▼"}{Math.abs(recent.delta)}</span>
+            <span title={recent.snapshot ? `Считается от зафиксированного значения на ${recent.from}. Это число задним числом не меняется.` : undefined}
+              style={{ color: recent.delta > 0 ? C.positive : C.negative }}>{recent.delta > 0 ? "▲" : "▼"}{Math.abs(recent.delta)}</span>
           )}
           {recent && recent.delta === 0 && !recent.idle && <span style={{ color: C.slateFaint }}>0</span>}
           {/* Простой — это не падение рейтинга, а отсутствие данных за период.
@@ -303,6 +357,14 @@ function PcrRow({ r, i, playersById, rows, provisional, refDate, period }) {
             {r.change !== 0 && <> · {r.change > 0 ? "рост" : "снижение"} на {Math.abs(r.change)} очков</>}
             <br />
             Сыграно {r.games} — {r.wins} побед, {r.losses} поражений, доля очков {r.pointShare != null ? Math.round(r.pointShare * 100) + "%" : "—"} · надёжность {Math.round(r.reliability * 100)}%
+            <br />
+            <span style={{ color: C.slate }}>
+              Место в таблице: <b>{r.elo}</b> − {K_CONF}×<b>{r.rdNow}</b> = <b>{r.conservative}</b>.
+              Из рейтинга вычитается неопределённость оценки, поэтому тот, про кого данных мало,
+              стоит ниже при равном рейтинге. У набравших матчи неопределённость одинакова,
+              и между собой они не сдвигаются.
+              {r.rdNow > 120 && <> Чтобы коридор сузился, нужны матчи: каждый сыгранный уменьшает его.</>}
+            </span>
             {recent && recent.idle && (
               <><br /><span style={{ color: C.slateFaint }}>
                 За период «{period.label.toLowerCase()}» игр нет — рейтинг не менялся.
@@ -329,11 +391,18 @@ function PcrRow({ r, i, playersById, rows, provisional, refDate, period }) {
 // Подпись колонки короче кнопки: «НЕДЕЛЯ» в 52px наезжает на «РЕЙТИНГ».
 const SHORT = { day: "ДЕНЬ", week: "7 ДН.", month: "30 ДН." };
 
-function PcrTable({ rows, playersById }) {
+function PcrTable({ rows, playersById, snapshots = [] }) {
   const [showCalibration, setShowCalibration] = useState(false);
   const [periodKey, setPeriodKey] = useState("month");
+  // Все хуки — до любого раннего возврата, иначе React падает с ошибкой #310.
+  const [showArchive, setShowArchive] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
   if (!rows.length) return <div style={{ ...panel, padding: 24, textAlign: "center", fontSize: 13.5, color: C.slateFaint, border: `1px dashed ${C.rule}` }}>Нет игроков.</div>;
-  const rated = rows.filter((r) => r.rated);
+  // Архив — те, кто не играл дольше IDLE_ARCHIVE_DAYS. Рейтинг у них
+  // сохраняется, из основной таблицы они просто убраны: их оценка описывает
+  // форму, которой давно нет. Так же поступают FIDE (отметка «inactive»)
+  // и UTR. При возвращении игрок стартует со своего же рейтинга.
+  const { active: rated, archived } = splitByActivity(rows);
   const provisional = rows.filter((r) => !r.rated && r.games > 0);
   const untouched = rows.filter((r) => r.games === 0);
   // Окно динамики отсчитывается от последней сыгранной игры, а не от сегодня.
@@ -373,13 +442,34 @@ function PcrTable({ rows, playersById }) {
   return (
     <>
       <div style={note}>
-        <b>PC Rating</b> — рейтинг по модели Elo с поправкой на счёт. Учитываются все матчи и все
-        раунды турниров Mexicano и Americano: рейтинг пары — среднее партнёров, и после каждого
-        матча обе стороны сдвигаются на столько, насколько результат разошёлся с ожидаемым. Чем
-        крупнее разрыв в счёте, тем сильнее сдвиг. Доигранный матч весит полным весом независимо
-        от дистанции; недоигранный и короткий матч из раздела «Матчи» — меньше.
-        Вся история пересчитывается заново при каждом обновлении, поэтому порядок матчей на итог
-        не влияет.
+        <b>PC Rating</b> — оценка силы по модели Elo с поправкой на счёт: обе пары сдвигаются на
+        столько, насколько результат разошёлся с ожидаемым. Поэтому победа с меньшим счётом, чем
+        ожидался, снижает рейтинг, а достойное поражение — повышает.
+        <br /><br />
+        <b>Место в таблице ≠ рейтинг.</b> Под каждым рейтингом стоит ширина коридора
+        неопределённости (<span style={{ fontFamily: FM }}>±{" "}число</span>). Порядок
+        строится по величине «рейтинг − {K_CONF}×коридор», поэтому игрок с одним турниром не
+        возглавляет список, пока не наберёт матчей. На тех, кто матчи уже набрал, это не влияет.
+        <br />
+        <button onClick={() => setShowHelp((v) => !v)} style={{
+          marginTop: 8, fontSize: 12, color: C.action, background: "none", border: "none",
+          cursor: "pointer", padding: 0, textDecoration: "underline",
+        }}>{showHelp ? "Свернуть подробности" : "Подробнее: как считается и что с теми, кто не играет"}</button>
+      </div>
+
+      {showHelp && (
+      <div style={note}>
+        <b>Что учитывается.</b> Все матчи и все раунды турниров Mexicano и Americano. Рейтинг пары —
+        среднее партнёров. Чем крупнее разрыв в счёте, тем сильнее сдвиг. Доигранный матч весит
+        полным весом независимо от дистанции; недоигранный и короткий матч из раздела «Матчи» —
+        меньше. Вся история пересчитывается заново при каждом обновлении, поэтому порядок матчей
+        на итог не влияет. Игроки менее {MIN_RATED_GAMES} матчей в зачёт не идут.
+        <br /><br />
+        <b>Почему коридор решает место.</b> У того, кто сыграл много, коридор минимален; у того,
+        кто сыграл один турнир, — втрое шире. Восемь матчей с удачным счётом дают такую же высокую
+        оценку, как сто матчей ровной игры, но доверия к ней меньше — и таблица это показывает.
+        Коридор сужается с каждым сыгранным матчем. Так же ранжирует TrueSkill, так же помечает
+        ненадёжные оценки UTR.
         <br /><br />
         <b>Динамика.</b> Период переключается кнопками ниже: день, неделя или 30 дней. Окно
         отсчитывается от последней сыгранной в сообществе игры
@@ -388,17 +478,51 @@ function PcrTable({ rows, playersById }) {
         У того, кто в выбранном периоде не играл, вместо стрелки стоит срок простоя
         (например, <span style={{ fontFamily: FM }}>·14д</span>): рейтинг за это время не менялся,
         потому что меняют его только сыгранные матчи. Простой не отнимает очков — он снижает
-        надёжность оценки.
-        Игроки менее {MIN_RATED_GAMES} матчей в зачёт не идут.
+        надёжность оценки. Если по периоду есть зафиксированный снимок, изменение считается
+        от него — тогда число не меняется задним числом при пересчёте истории.
+        <br /><br />
+        <b>Кто не играет.</b> Через {IDLE_INACTIVE_DAYS} дней без игр строка помечается сроком
+        простоя, через {IDLE_ARCHIVE_DAYS} — уходит в «Архив» под таблицей. Рейтинг при этом
+        сохраняется: обнулять его неправильно, иначе вернувшийся заходит как новичок и искажает
+        оценку всем, с кем сыграет.
+        <br /><br />
         Нажмите на строку, чтобы увидеть динамику, встречи и вклад каждого матча.
       </div>
+      )}
 
       {periodPicker}
 
       <div style={panel}>
         {head}
-        {rated.map((r, i) => <PcrRow key={r.id} r={r} i={i} playersById={playersById} rows={rows} refDate={refDate} period={period} />)}
+        {rated.map((r, i) => <PcrRow key={r.id} r={r} i={i} playersById={playersById} rows={rows} refDate={refDate} period={period} snapshots={snapshots} />)}
       </div>
+
+      {archived.length > 0 && (
+        <div style={{ marginTop: 18 }}>
+          <button onClick={() => setShowArchive((v) => !v)} style={{
+            display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left",
+            fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.06em",
+            background: "none", border: "none", cursor: "pointer", padding: "0 0 8px",
+          }}>
+            <span>Архив — не играли больше {Math.round(IDLE_ARCHIVE_DAYS / 30)} мес. ({archived.length})</span>
+            <span style={{ fontFamily: FM }}>{showArchive ? "−" : "+"}</span>
+          </button>
+          {showArchive && (
+            <>
+              <div style={{ ...note, marginBottom: 8 }}>
+                Рейтинг сохранён и при возвращении не обнуляется — игрок продолжит с него же.
+                Из основной таблицы эти строки убраны потому, что оценка описывает форму на день
+                последней игры, а не сегодняшнюю. Первые матчи после возвращения двигают рейтинг
+                заметно сильнее обычного: коридор неопределённости за время простоя расширился.
+              </div>
+              <div style={panel}>
+                {head}
+                {archived.map((r, i) => <PcrRow key={r.id} r={r} i={i} playersById={playersById} rows={rows} refDate={refDate} period={period} snapshots={snapshots} provisional />)}
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       {provisional.length > 0 && (
         <>
@@ -407,7 +531,7 @@ function PcrTable({ rows, playersById }) {
           </div>
           <div style={panel}>
             {head}
-            {provisional.map((r, i) => <PcrRow key={r.id} r={r} i={i} playersById={playersById} rows={rows} refDate={refDate} period={period} provisional />)}
+            {provisional.map((r, i) => <PcrRow key={r.id} r={r} i={i} playersById={playersById} rows={rows} refDate={refDate} period={period} snapshots={snapshots} provisional />)}
           </div>
         </>
       )}
@@ -591,9 +715,92 @@ function QuestionnaireForm({ me, players, isAdmin, onSaved }) {
 // PC Rating идёт первым и открывается по умолчанию: это и есть рейтинг.
 // Остальные вкладки — описательная статистика, а не ранжирование.
 const TABS = [
-  ["pcr", "PC Rating"], ["all", "Всё"], ["tournaments", "Турниры"],
-  ["matches", "Матчи"], ["ntrp", "NTRP"],
+  ["pcr", "PC Rating"], ["activity", "Активность"], ["all", "Всё"],
+  ["tournaments", "Турниры"], ["matches", "Матчи"], ["ntrp", "NTRP"],
 ];
+
+// ============================================================================
+// Зачёт по активности
+// ============================================================================
+// Отдельный список, отвечающий на вопрос «кто больше играет и набирает».
+// В рейтинг это намеренно не входит: рейтинг оценивает силу, и частота игр
+// не должна его двигать. Но вопрос законный, поэтому у него своя таблица.
+const ACTIVITY_PERIODS = [
+  ["month", "30 дней", 30], ["quarter", "3 месяца", 90],
+  ["season", "Сезон", 365], ["all", "Всё время", null],
+];
+
+function ActivityTable({ rows, playersById }) {
+  const [periodKey, setPeriodKey] = useState("month");
+  const entry = ACTIVITY_PERIODS.find((p) => p[0] === periodKey) || ACTIVITY_PERIODS[0];
+  const refDate = rows.lastGameDate ? new Date(rows.lastGameDate) : new Date();
+  const standings = useMemo(
+    () => activityStandings(rows, entry[2], refDate),
+    [rows, entry[2]],
+  );
+
+  return (
+    <>
+      <div style={note}>
+        <b>Это зачёт по активности, а не рейтинг.</b> Здесь выше тот, кто больше играет, —
+        ровно то, чего рейтинг намеренно не делает. Сила соперников не учитывается: обыграть
+        новичка и обыграть сильнейшую пару стоит тут одинаково. Если нужен ответ на вопрос
+        «насколько я силён» — это вкладка <b>PC Rating</b>; если «кто у нас играет больше
+        всех» — эта.
+        <br /><br />
+        Порядок строится по числу сыгранных матчей, при равенстве — по набранным очкам.
+        Матчи и очки те же самые, на которых стоит рейтинг, поэтому разойтись две таблицы
+        не могут. Период отсчитывается от последней игры в сообществе
+        {rows.lastGameDate ? ` (${rows.lastGameDate})` : ""}, а не от сегодняшнего числа.
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+        <span style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginRight: 2 }}>За</span>
+        {ACTIVITY_PERIODS.map(([k, label]) => (
+          <button key={k} onClick={() => setPeriodKey(k)} style={{
+            fontSize: 12.5, fontWeight: 600, padding: "5px 12px", borderRadius: 8, cursor: "pointer",
+            background: k === periodKey ? C.court : C.card, color: k === periodKey ? "#fff" : C.ink,
+            border: `1px solid ${k === periodKey ? C.court : C.rule}`,
+          }}>{label}</button>
+        ))}
+      </div>
+
+      {standings.length === 0 ? (
+        <div style={{ ...panel, padding: 24, textAlign: "center", fontSize: 13.5, color: C.slateFaint, border: `1px dashed ${C.rule}` }}>
+          За этот период игр не было.
+        </div>
+      ) : (
+        <div style={panel}>
+          <div style={headRow}>
+            <span style={{ width: 26 }}>#</span><span style={{ flex: 1 }}>Игрок</span>
+            <span style={{ width: 46, textAlign: "right" }}>Турн.</span>
+            <span style={{ width: 46, textAlign: "right" }}>Матчи</span>
+            <span style={{ width: 52, textAlign: "right" }}>Очки</span>
+            <span style={{ width: 46, textAlign: "right" }}>Доля</span>
+          </div>
+          {standings.map((a, i) => {
+            const p = playersById[a.id];
+            return (
+              <div key={a.id} style={{ display: "flex", alignItems: "center", padding: "10px 13px", borderTop: `1px solid ${C.rule}`, background: i === 0 ? "#F2F8F5" : C.card }}>
+                <span style={{ width: 26, fontFamily: FM, fontSize: 12.5, fontWeight: i < 3 ? 700 : 400, color: i < 3 ? MEDAL[i] : C.slateFaint }}>{i + 1}</span>
+                <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
+                  <Avatar player={p} size={26} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p ? fullName(p) : a.id}</span>
+                </span>
+                <span style={{ width: 46, textAlign: "right", fontFamily: FM, fontSize: 12.5 }}>{a.tournaments}</span>
+                <span style={{ width: 46, textAlign: "right", fontFamily: FM, fontSize: 12.5, fontWeight: 700 }}>{a.matches}</span>
+                <span style={{ width: 52, textAlign: "right", fontFamily: FM, fontSize: 12.5, color: C.court }}>{a.pointsFor}</span>
+                <span style={{ width: 46, textAlign: "right", fontFamily: FM, fontSize: 12, color: C.slate }}>
+                  {a.share != null ? Math.round(a.share * 100) + "%" : "—"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}
 
 function App() {
   const [data, setData] = useState(null);
@@ -685,6 +892,11 @@ function App() {
           </>
         )}
 
+        {tab === "activity" && (
+          pcrRows ? <ActivityTable rows={pcrRows} playersById={playersById} />
+            : <div style={{ ...panel, padding: 24, textAlign: "center", color: C.slateFaint }}>Нет данных.</div>
+        )}
+
         {tab === "ntrp" && <NtrpTable rows={ntrpRows(data)} playersById={playersById} />}
 
         {tab === "pcr" && (
@@ -699,7 +911,7 @@ function App() {
               ))}
             </div>
             {sub === "pcr"
-              ? <PcrTable rows={pcrRows} playersById={playersById} />
+              ? <PcrTable rows={pcrRows} playersById={playersById} snapshots={data.ratingSnapshots || []} />
               : <QuestionnaireForm me={me} players={players} isAdmin={isAdmin} onSaved={load} />}
           </>
         )}

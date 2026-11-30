@@ -88,6 +88,50 @@ const SEED_EVIDENCE = 5;             // матчей, при которых по
 
 export const INITIAL_WEIGHT = 10;    // анкета ≈ столько матчей (для «надёжности»)
 
+// --- место в таблице -------------------------------------------------------
+// Рейтинг и МЕСТО В ТАБЛИЦЕ — разные величины. Рейтинг отвечает «насколько
+// силён», место отвечает «насколько мы в этом уверены». Без второго вопроса
+// игрок с одним турниром возглавляет список: восемь матчей с удачным счётом
+// дают высокую оценку, а то, что она построена на восьми матчах, в таблице
+// никак не видно. Проверено на модели: 8 матчей перевесили 96, и порядок
+// двух игроков оказался обратным их реальной силе.
+//
+// Лечится тем же приёмом, что в TrueSkill (там ранжируют по mu - 3*sigma):
+// из оценки вычитается неопределённость. У всех, кто набрал матчи, RD
+// одинаков и равен RD_MIN, поэтому между собой они не сдвигаются — вниз
+// уезжают только те, про кого данных мало.
+export const K_CONF = 2;
+
+// --- активность ------------------------------------------------------------
+// Простой НЕ снижает рейтинг (см. комментарий к recentChange). Но держать
+// в основной таблице того, кто не играет полгода, бессмысленно: его оценка
+// описывает форму, которой давно нет. FIDE помечает такого «inactive» и
+// убирает из публикуемых списков, UTR показывает оценку как ненадёжную.
+export const IDLE_INACTIVE_DAYS = 60;
+export const IDLE_ARCHIVE_DAYS = 180;
+export const STATUS_ACTIVE = "active";
+export const STATUS_INACTIVE = "inactive";
+export const STATUS_ARCHIVED = "archived";
+
+// RD, «состаренный» до опорной даты. Внутри пересчёта дрейф применяется в
+// момент следующего матча — поэтому у того, кто не играет, в строке остаётся
+// RD на день последней игры, и надёжность показывает 100% даже через год.
+// Здесь тот же дрейф доводится до даты отсчёта, чтобы таблица показывала
+// «как сейчас», а не «как было».
+export function driftedRd(rd, idleDaysCount) {
+  const base = Number.isFinite(rd) ? rd : RD_START_BLANK;
+  if (!Number.isFinite(idleDaysCount) || idleDaysCount <= 0) return clamp(base, RD_MIN, RD_MAX);
+  const wks = idleDaysCount / 7;
+  return clamp(Math.sqrt(base * base + RD_DRIFT_PER_WEEK * RD_DRIFT_PER_WEEK * wks), RD_MIN, RD_MAX);
+}
+
+export function activityStatus(idleDaysCount) {
+  if (!Number.isFinite(idleDaysCount)) return STATUS_ARCHIVED;
+  if (idleDaysCount >= IDLE_ARCHIVE_DAYS) return STATUS_ARCHIVED;
+  if (idleDaysCount >= IDLE_INACTIVE_DAYS) return STATUS_INACTIVE;
+  return STATUS_ACTIVE;
+}
+
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const clampElo = (v) => clamp(v, ELO_FLOOR, ELO_CEIL);
 const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
@@ -288,7 +332,10 @@ export function initialLevels(data) {
 // гораздо более пологим наклоном, чем у классического Elo: Elo предсказывает
 // вероятность победы, здесь предсказывается доля розыгрышей, а она по природе
 // заметно ближе к 0.5.
-function expectedShare(eloA, eloB) {
+// Экспортируется, чтобы карточка раунда могла показать ожидаемую долю ДО
+// ввода счёта. Пока ориентир виден только задним числом, минус после победы
+// выглядит произволом; показанный заранее, он превращается в понятную цель.
+export function expectedShare(eloA, eloB) {
   return 1 / (1 + Math.pow(10, -(eloA - eloB) / SHARE_SPREAD));
 }
 
@@ -441,6 +488,11 @@ export function computePCR(data, opts = {}) {
     }));
   }
 
+  // Опорная дата считается ДО сборки строк: от неё зависят срок простоя,
+  // состаренный RD и статус активности в каждой строке.
+  const refDateStr = games.length ? games[games.length - 1].date : null;
+  const refDate = refDateStr ? new Date(refDateStr) : new Date();
+
   const ids = new Set([...Object.keys(init), ...Object.keys(result.elo)]);
   const rows = [...ids].map((pid) => {
     const list = result.history[pid] || [];
@@ -450,9 +502,19 @@ export function computePCR(data, opts = {}) {
     const wins = list.filter((h) => h.share > 0.5).length;
     const pointsFor = list.reduce((s, h) => s + (h.game.sideA.includes(pid) ? h.game.scoreA : h.game.scoreB), 0);
     const pointsAgainst = list.reduce((s, h) => s + (h.game.sideA.includes(pid) ? h.game.scoreB : h.game.scoreA), 0);
+    const lastPlayed = n ? list[n - 1].game.date : null;
+    const lastDate = lastPlayed ? new Date(lastPlayed) : null;
+    const idle = lastDate && !isNaN(lastDate)
+      ? Math.max(0, Math.round((refDate - lastDate) / 86400000))
+      : null;
+    const rdStored = result.rd[pid] != null ? result.rd[pid] : RD_START_BLANK;
+    // Округляем ДО вычисления консервативной оценки, чтобы игрок мог
+    // проверить её на бумаге по тем же числам, что видит в таблице.
+    const eloRounded = Math.round(finalElo);
+    const rdNow = Math.round(driftedRd(rdStored, idle));
     return {
       id: pid,
-      elo: Math.round(finalElo),
+      elo: eloRounded,
       rating: r2(eloToLevel(finalElo)),       // уровень 0–7, им пользуется движок турниров
       startElo: Math.round(startElo),
       initial: init[pid] ? init[pid].level : DEFAULT_LEVEL,
@@ -460,21 +522,31 @@ export function computePCR(data, opts = {}) {
       change: Math.round(finalElo - startElo),
       games: n,
       rated: n >= MIN_RATED_GAMES,
-      rd: Math.round(result.rd[pid] != null ? result.rd[pid] : RD_START_BLANK),
-      // Надёжность: от RD, а не от числа матчей — она учитывает и простои.
-      reliability: clamp((RD_MAX - (result.rd[pid] != null ? result.rd[pid] : RD_START_BLANK)) / (RD_MAX - RD_MIN), 0, 1),
+      rd: Math.round(rdStored),
+      // RD на опорную дату: у простаивающего он больше, чем на день последней
+      // игры, и именно это число описывает сегодняшнюю осведомлённость модели.
+      rdNow,
+      // Надёжность: от состаренного RD, а не от числа матчей — иначе у того,
+      // кто не играл год, в таблице стоит 100%.
+      reliability: clamp((RD_MAX - rdNow) / (RD_MAX - RD_MIN), 0, 1),
+      // Величина, по которой строится МЕСТО в таблице (см. K_CONF).
+      conservative: eloRounded - K_CONF * rdNow,
+      idleDays: idle,
+      status: n ? activityStatus(idle) : STATUS_ARCHIVED,
       wins,
       losses: n - wins,
       pointsFor, pointsAgainst,
       pointShare: pointsFor + pointsAgainst ? r2(pointsFor / (pointsFor + pointsAgainst)) : null,
-      lastPlayed: n ? list[n - 1].game.date : null,
+      lastPlayed,
       history: list,
     };
   });
 
-  // Зачётные сверху по рейтингу, незачётные (менее MIN_RATED_GAMES матчей)
-  // всегда ниже — чтобы новичок с одной случайной победой не возглавлял таблицу.
-  rows.sort((a, b) => (b.rated - a.rated) || (b.elo - a.elo));
+  // Порядок в таблице: зачётные сверху, между собой — по консервативной
+  // оценке, а не по «сырому» рейтингу. Так игрок с одним турниром не
+  // возглавляет список, пока не наберёт матчей; на тех, кто уже набрал,
+  // это не влияет — у них RD одинаков и вычитается одинаково.
+  rows.sort((a, b) => (b.rated - a.rated) || (b.conservative - a.conservative) || (b.elo - a.elo));
   rows.convergence = convergence;
   rows.scaleShift = Math.round(scaleShift);
   rows.passesUsed = passesUsed;
@@ -490,6 +562,68 @@ export function computePCR(data, opts = {}) {
 // Только зачётные строки — то, что показывается как рейтинг-лист.
 export function ratedRows(rows) {
   return rows.filter((r) => r.rated);
+}
+
+// Зачётные, разложенные по активности: основная таблица и архив отдельно.
+// Порядок внутри каждой группы уже задан сортировкой computePCR.
+export function splitByActivity(rows) {
+  const rated = ratedRows(rows);
+  return {
+    active: rated.filter((r) => r.status !== STATUS_ARCHIVED),
+    archived: rated.filter((r) => r.status === STATUS_ARCHIVED),
+    unrated: rows.filter((r) => !r.rated && r.games > 0),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Зачёт по активности
+// ---------------------------------------------------------------------------
+// Отдельная таблица, отвечающая на вопрос «кто больше играет и набирает».
+// В рейтинг это намеренно не входит: рейтинг оценивает силу, и частота игр
+// не должна его двигать — иначе он перестанет быть оценкой силы. Но вопрос
+// сам по себе законный, поэтому у него своя таблица и свой порядок.
+//
+// Считается из той же истории матчей, что и рейтинг, поэтому разойтись они
+// не могут. days = null — за всё время.
+export function activityStandings(rows, days = null, now = null) {
+  const ref = now instanceof Date ? now : (now ? new Date(now) : (rows.lastGameDate ? new Date(rows.lastGameDate) : new Date()));
+  const cutoff = days ? new Date(ref.getTime() - days * 86400000) : null;
+  const out = rows
+    .filter((r) => r.games > 0)
+    .map((r) => {
+      const inWindow = (r.history || []).filter((h) => {
+        if (!cutoff) return true;
+        const d = new Date(h.game.date);
+        return !isNaN(d) && d >= cutoff;
+      });
+      const tournaments = new Set();
+      let pointsFor = 0, pointsAgainst = 0, wins = 0;
+      inWindow.forEach((h) => {
+        const mine = h.game.sideA.includes(r.id);
+        pointsFor += mine ? h.game.scoreA : h.game.scoreB;
+        pointsAgainst += mine ? h.game.scoreB : h.game.scoreA;
+        if (h.share > 0.5) wins += 1;
+        if (h.game.tournamentId) tournaments.add(h.game.tournamentId);
+      });
+      const matches = inWindow.length;
+      return {
+        id: r.id,
+        tournaments: tournaments.size,
+        matches,
+        wins,
+        losses: matches - wins,
+        pointsFor,
+        pointsAgainst,
+        diff: pointsFor - pointsAgainst,
+        perGame: matches ? r2(pointsFor / matches) : 0,
+        share: pointsFor + pointsAgainst ? r2(pointsFor / (pointsFor + pointsAgainst)) : null,
+      };
+    })
+    .filter((r) => r.matches > 0);
+  // Порядок: сначала сыгранные матчи (это и есть «кто больше играет»),
+  // при равенстве — набранные очки.
+  out.sort((a, b) => (b.matches - a.matches) || (b.pointsFor - a.pointsFor));
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +711,41 @@ export function recentChange(row, days = 30, now = new Date()) {
     delta: Math.round(inWindow[inWindow.length - 1].elo - inWindow[0].before),
     games: inWindow.length,
     idle: false,
+  };
+}
+
+// Изменение рейтинга по ЗАФИКСИРОВАННЫМ снимкам, а не пересчётом истории.
+//
+// Разница принципиальная. recentChange() складывает сдвиги по матчам внутри
+// окна — и получает число, которое меняется задним числом: сдвиги в старых
+// матчах зависят от оценки соперников, а та уточняется с каждой их новой
+// игрой. Снимок же хранит то, что таблица показывала в день турнира, поэтому
+// «за неделю −91» через месяц остаётся −91.
+//
+// snapshots — массив из data.ratingSnapshots (пишет сервер при завершении
+// турнира). Берётся самый свежий снимок НЕ ПОЗЖЕ начала окна: он и есть
+// «сколько было тогда». Если такого снимка нет (окно глубже истории
+// фиксации) — возвращается null, и вызывающий откатывается на recentChange.
+export function changeFromSnapshots(snapshots, playerId, currentElo, days, now = new Date()) {
+  if (!Array.isArray(snapshots) || !snapshots.length) return null;
+  if (!Number.isFinite(currentElo)) return null;
+  const ref = now instanceof Date ? now : new Date(now);
+  if (isNaN(ref)) return null;
+  const cutoff = new Date(ref.getTime() - days * 86400000);
+  let best = null;
+  snapshots.forEach((s) => {
+    if (!s || !Array.isArray(s.rows)) return;
+    const stamp = new Date(s.lastGameDate || s.at);
+    if (isNaN(stamp) || stamp > cutoff) return;
+    if (!best || new Date(best.lastGameDate || best.at) < stamp) best = s;
+  });
+  if (!best) return null;
+  const was = best.rows.find((r) => r.playerId === playerId);
+  if (!was) return null;
+  return {
+    delta: currentElo - was.elo,
+    from: best.lastGameDate || best.at,
+    snapshot: true,
   };
 }
 

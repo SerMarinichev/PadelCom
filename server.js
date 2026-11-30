@@ -117,6 +117,62 @@ function nowISOServer() {
   return new Date().toISOString();
 }
 
+// ---- снимки рейтинга -------------------------------------------------------
+// Рейтинг пересчитывается из всей истории при каждом открытии таблицы, поэтому
+// старые значения «плывут»: когда бывшие соперники играют новые матчи, их
+// оценка уточняется, а вместе с ней и ожидаемый счёт в уже сыгранных матчах.
+// Измеренное расхождение на недельной дельте доходило до 23 Elo — игрок видел
+// одно число в день турнира и другое неделю спустя.
+//
+// Снимок фиксирует, что рейтинг показывал НА МОМЕНТ завершения турнира.
+// Считает его сервер по той же модели, что и клиент: присланному клиентом
+// рейтингу доверять нельзя, а нужна здесь именно воспроизводимость.
+// ---- расписание Американо --------------------------------------------------
+// Американо строится ЦЕЛИКОМ при создании турнира: сетка известна заранее и от
+// результатов не зависит. Это и даёт гарантию «каждый с каждым в паре ровно
+// один раз» — прежняя пораундовая жеребьёвка её дать не могла, потому что
+// строила каждый раунд жадно, не зная будущих.
+//
+// Считает сервер, а не браузер: расписание должно быть одинаковым у всех и не
+// зависеть от того, с какого устройства создавали турнир.
+let americanoModulePromise = null;
+function loadAmericanoModule() {
+  if (!americanoModulePromise) americanoModulePromise = import("./americano.js");
+  return americanoModulePromise;
+}
+
+let pcrModulePromise = null;
+function loadPcrModule() {
+  // pcr.js — ESM, server.js — CommonJS, поэтому только динамический import.
+  // Модуль кэшируется: это чистый расчёт без состояния.
+  if (!pcrModulePromise) pcrModulePromise = import("./pcr.js");
+  return pcrModulePromise;
+}
+
+const RATING_SNAPSHOT_LIMIT = 400;   // примерно 4 года еженедельных турниров
+
+async function buildRatingSnapshot(data, tournamentId) {
+  const pcr = await loadPcrModule();
+  const rows = pcr.computePCR(data);
+  return {
+    id: `snap-${tournamentId || "manual"}-${Date.now().toString(36)}`,
+    at: nowISOServer(),
+    tournamentId: tournamentId || null,
+    lastGameDate: rows.lastGameDate || null,
+    gamesCount: rows.gamesCount || 0,
+    // Только зачётные: незачётные строки в таблице не показываются.
+    rows: rows.filter((r) => r.rated).map((r) => ({
+      playerId: r.id,
+      elo: r.elo,
+      conservative: r.conservative,
+      rating: r.rating,
+      rd: r.rd,
+      rdNow: r.rdNow,
+      games: r.games,
+    })),
+  };
+}
+
 // Проставляет отметки времени раундам и матчам турнира, сравнивая присланное
 // состояние с тем, что лежит на сервере. Новый раунд получает createdAt,
 // матч с впервые внесённым или изменённым счётом — scoredAt и автора.
@@ -450,7 +506,7 @@ async function updateBlob(mutator) {
 const PROTECTED_COLLECTIONS = [
   "players", "places", "placeTypes", "sessions", "eventTypes", "tournaments",
   "mexicanoTournaments", "matchRecords", "teams", "pairs", "polls",
-  "closedTransfers", "articles", "videos",
+  "closedTransfers", "articles", "videos", "ratingSnapshots",
 ];
 
 // Последний рубеж перед записью в хранилище. Через saveBlobInner проходит КАЖДАЯ
@@ -1361,6 +1417,31 @@ async function processTelegramUpdate(update, data) {
     const creator = creatorSession ? creatorSession.playerId : "admin";
     try {
       const body = await readJsonBody(req);
+      const wantFormat = body.format === "americano" ? "americano" : "mexicano";
+      const wantManual = body.manual === true;
+      const wantPlayers = Array.isArray(body.playerIds) ? body.playerIds : [];
+      const wantCourts = Number(body.courts) || 1;
+      const wantTarget = Number(body.targetRounds) > 0 ? Number(body.targetRounds) : null;
+
+      // Расписание готовится ДО записи в хранилище: если генерация почему-то
+      // не удалась, турнир всё равно создаётся — просто с пустыми раундами,
+      // как раньше, и организатор соберёт их вручную.
+      let schedule = { rounds: [], full: 0, method: null, report: null };
+      if (wantFormat === "americano" && !wantManual && wantPlayers.length >= 4) {
+        try {
+          const am = await loadAmericanoModule();
+          const built = am.buildAmericanoSchedule(wantPlayers, wantCourts, wantTarget);
+          schedule = {
+            rounds: built.rounds || [],
+            full: built.full || 0,
+            method: built.method || null,
+            report: am.scheduleReport(built.rounds || [], wantPlayers),
+          };
+        } catch (e) {
+          console.error(`[americano] расписание не построено: ${e && e.message}`);
+        }
+      }
+
       let created = null;
       await updateBlob((data) => {
         created = {
@@ -1368,8 +1449,8 @@ async function processTelegramUpdate(update, data) {
           name: body.name || "Mexicano",
           date: body.date || todayISOServer(),
           pointsPerMatch: Number(body.pointsPerMatch) || 24,
-          courts: Number(body.courts) || 1,
-          format: body.format === "americano" ? "americano" : "mexicano",
+          courts: wantCourts,
+          format: wantFormat,
           seeding: body.seeding === "1+3" ? "1+3" : "1+4",
           venueId: typeof body.venueId === "string" && body.venueId ? body.venueId : null,
           startTime: normalizeStartTime(body.startTime),
@@ -1378,9 +1459,15 @@ async function processTelegramUpdate(update, data) {
           // предлагал сформировать раунд алгоритмом там, где состав уже известен.
           manual: body.manual === true,
           targetRounds: Number(body.targetRounds) > 0 ? Number(body.targetRounds) : null,
-          playerIds: Array.isArray(body.playerIds) ? body.playerIds : [],
+          playerIds: wantPlayers,
           withdrawals: [],
-          rounds: [],
+          rounds: schedule.rounds,
+          // Признак, что сетка сгенерирована заранее и жеребьёвка по ходу
+          // турнира не нужна: интерфейс по нему прячет «Сформировать раунд».
+          scheduled: schedule.rounds.length > 0,
+          scheduleMethod: schedule.method,
+          scheduleFull: schedule.full,
+          scheduleReport: schedule.report,
           finished: false,
           createdAt: nowISOServer(),
           createdBy: creator,
@@ -1404,7 +1491,8 @@ async function processTelegramUpdate(update, data) {
       const body = await readJsonBody(req);
       let found = false;
       let saved = null;
-      await updateBlob((data) => {
+      let justFinished = false;
+      await updateBlob(async (data) => {
         data.mexicanoTournaments = (data.mexicanoTournaments || []).map((t) => {
           if (t.id !== id) return t;
           found = true;
@@ -1434,12 +1522,38 @@ async function processTelegramUpdate(update, data) {
           const next = {
             ...t, ...body, rounds, venueId, joins, startTime,
             manual: body.manual === undefined ? (t.manual === true) : body.manual === true,
+          // Признаки сгенерированного расписания ставит только создание турнира.
+          // Клиент их не меняет: иначе достаточно одного сохранения старой
+          // версией страницы, чтобы турнир «забыл», что сетка готова заранее.
+          scheduled: t.scheduled === true,
+          scheduleMethod: t.scheduleMethod || null,
+          scheduleFull: t.scheduleFull || 0,
+          scheduleReport: t.scheduleReport || null,
             id: t.id, createdAt: t.createdAt, createdBy: t.createdBy || null,
             updatedAt: nowISOServer(), updatedBy: editor,
           };
+          // Переход «идёт» → «завершён» — единственный момент, когда снимается
+          // рейтинг. Снимаем именно по переходу, а не по признаку finished:
+          // иначе каждое сохранение завершённого турнира плодило бы снимки.
+          if (!t.finished && next.finished === true) justFinished = true;
           saved = next;
           return next;
         });
+        if (justFinished) {
+          // Снимок строится уже ПОСЛЕ внесения турнира в data, чтобы в него
+          // попали его собственные матчи. Сбой расчёта не должен срывать
+          // сохранение самого турнира — результаты важнее снимка.
+          try {
+            const snap = await buildRatingSnapshot(data, id);
+            const list = Array.isArray(data.ratingSnapshots) ? data.ratingSnapshots : [];
+            // Один снимок на турнир: если турнир открывали заново и снова
+            // завершали, старый снимок заменяется, а не копится рядом.
+            data.ratingSnapshots = [...list.filter((s) => s && s.tournamentId !== id), snap]
+              .slice(-RATING_SNAPSHOT_LIMIT);
+          } catch (e) {
+            console.error(`[rating snapshot] не удалось снять рейтинг по турниру ${id}: ${e && e.message}`);
+          }
+        }
         return data;
       });
       if (!found) { send(res, 404, JSON.stringify({ error: "not found" }), { "Content-Type": "application/json" }); return; }
@@ -1603,6 +1717,10 @@ async function processTelegramUpdate(update, data) {
           // very next autosave from any open app tab would silently erase it.
           incoming.ntrpScale = current.ntrpScale || [];
           incoming.language = current.language || "ru";
+          // Снимки рейтинга пишет только сервер, при завершении турнира. Клиент
+          // это поле не присылает вовсе, поэтому обычное сохранение стёрло бы
+          // его целиком — а вместе с ним пропал бы весь смысл фиксации истории.
+          incoming.ratingSnapshots = current.ratingSnapshots || [];
           // Same staleness risk for matches recorded via the Telegram /матч bot flow:
           // finishMatchFlow() pushes directly into storage out-of-band from any open
           // app tab. A stale client save (loaded before the bot's match was added)

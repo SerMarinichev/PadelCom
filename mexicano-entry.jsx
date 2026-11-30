@@ -4,7 +4,7 @@ import {
   FORMATS, buildRound, computeStandings, sortedStandings, buildHistory,
   activePlayerIds, recommendedRounds, restIsEven, playingCount, joinBaselineSitOuts,
 } from "./engine.js";
-import { computePCR } from "./pcr.js";
+import { computePCR, expectedShare } from "./pcr.js";
 
 // ---------- design tokens (kept in sync with the main app) ----------
 const C = {
@@ -337,7 +337,12 @@ function StandingsTable({ tournament, standings, playersById }) {
             <span style={{ width: 24, fontFamily: FONT_MONO, fontSize: 12.5, color: i === 0 && !out ? C.court : C.slateFaint, fontWeight: i === 0 && !out ? 700 : 400 }}>{i + 1}</span>
             <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, minWidth: 0 }}>
               <Avatar player={p} size={24} dim={out} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textDecoration: out ? "line-through" : "none" }}>
+              {/* Свёрнутая таблица держит строки одной высоты, раскрытая
+                  показывает имя целиком — разбор читают внимательно. */}
+              <span style={{
+                textDecoration: out ? "line-through" : "none",
+                ...(isOpen ? { wordBreak: "break-word" } : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+              }}>
                 {p ? fullName(p) : "—"}
               </span>
               {out && <span title={reasonOf(r.id) || "выбыл"} style={{ fontSize: 10, color: C.rust, border: `1px solid ${C.rust}`, borderRadius: 999, padding: "0 6px", flex: "0 0 auto" }}>выбыл</span>}
@@ -389,31 +394,34 @@ function StandingsTable({ tournament, standings, playersById }) {
                     <div style={{ fontSize: 10, fontFamily: FONT_MONO, color: e.played ? C.ink : C.slateFaint, marginTop: 2 }}>
                       {e.played ? `${e.my}:${e.their}` : (e.rested ? "—" : "·")}
                     </div>
-                    <div style={{ fontSize: 9.5, color: C.slateFaint }}>р.{e.round}</div>
+                    <div style={{ fontSize: 9.5, color: C.slateFaint }}>{e.round}</div>
                   </div>
                 ))}
               </div>
 
               <div style={{ fontSize: 11, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>Матчи</div>
+              {/* Показываются ВСЕ раунды игрока, без ограничения: разбор нужен
+                  целиком, иначе по нему нельзя сверить итог таблицы.
+                  Номер раунда убран — строки и так идут по порядку, а место
+                  отдано именам, которые раньше обрезались. */}
               {br.entries.map((e, k) => (
-                <div key={k} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, padding: "5px 0", borderTop: k ? `1px solid ${C.rule}` : "none" }}>
-                  <span style={{ width: 28, fontFamily: FONT_MONO, fontSize: 11, color: C.slateFaint }}>р.{e.round}</span>
+                <div key={k} style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12.5, padding: "5px 0", borderTop: k ? `1px solid ${C.rule}` : "none" }}>
                   <span style={{ flex: 1, minWidth: 0 }}>
                     {e.rested ? (
                       <span style={{ color: C.rust }}>отдыхал</span>
                     ) : (
-                      <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <span style={{ display: "block", wordBreak: "break-word" }}>
                         {e.partner ? `с ${nameOf(e.partner)}` : "один"} против {(e.opponents || []).map(nameOf).join(" / ")}
                       </span>
                     )}
                   </span>
                   {!e.rested && (
                     <>
-                      <span style={{ fontFamily: FONT_MONO, fontSize: 12.5, width: 50, textAlign: "right", fontWeight: e.played && e.my > e.their ? 700 : 400 }}>
+                      <span style={{ fontFamily: FONT_MONO, fontSize: 12.5, width: 50, textAlign: "right", whiteSpace: "nowrap", fontWeight: e.played && e.my > e.their ? 700 : 400 }}>
                         {e.played ? `${e.my}:${e.their}` : "—"}
                       </span>
-                      <span title="Накопленные очки после этого раунда" style={{ fontFamily: FONT_MONO, fontSize: 11, width: 68, textAlign: "right", color: C.slateFaint, whiteSpace: "nowrap" }}>
-                        {e.played ? `итого ${e.scored}` : ""}
+                      <span title="Накопленные очки после этого раунда" style={{ fontFamily: FONT_MONO, fontSize: 11, width: 46, textAlign: "right", color: C.slateFaint, whiteSpace: "nowrap" }}>
+                        {e.played ? `= ${e.scored}` : ""}
                       </span>
                     </>
                   )}
@@ -431,8 +439,22 @@ function StandingsTable({ tournament, standings, playersById }) {
 // ============================================================================
 // One round
 // ============================================================================
-function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatch, onScore, canEnter, canEditSaved }) {
+function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatch, onScore, canEnter, canEditSaved, pcrElo }) {
   const nameOf = (id) => (playersById[id] ? fullName(playersById[id]) : "—");
+  // Ожидаемая доля очков для пары — до ввода счёта. Рейтинг пары это среднее
+  // партнёров; ровно от этой величины модель потом считает сдвиг. Пока
+  // ориентир виден только после матча, минус за победу читается как произвол.
+  const pairElo = (ids) => {
+    const vals = (ids || []).map((id) => (pcrElo && pcrElo[id] != null ? pcrElo[id] : null)).filter((v) => v != null);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  };
+  const forecast = (m) => {
+    const a = pairElo(m.team1), b = pairElo(m.team2);
+    if (a == null || b == null) return null;
+    const share = expectedShare(a, b);
+    const target = Number(pointsPerMatch) || 24;
+    return { share, target, points: Math.round(share * target) };
+  };
   return (
     <div style={{ background: C.card, border: `1px solid ${C.rule}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
       <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 10 }}>
@@ -461,6 +483,20 @@ function RoundCard({ round, roundIndex, savedMatches, playersById, pointsPerMatc
           <div key={mi} style={{ borderTop: mi === 0 ? "none" : `1px solid ${C.rule}`, paddingTop: mi === 0 ? 0 : 10, marginTop: mi === 0 ? 0 : 10 }}>
             <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 6 }}>
               <span style={{ fontSize: 10.5, color: C.slateFaint, textTransform: "uppercase", letterSpacing: "0.05em" }}>Корт {m.court}</span>
+              {/* Ориентир до матча: столько очков модель ждёт от первой пары.
+                  Набрали больше — рейтинг вверх, меньше — вниз, даже при победе.
+                  Показываем всегда, и до ввода счёта, и после, чтобы результат
+                  можно было сверить с ожиданием прямо в строке. */}
+              {(() => {
+                const f = forecast(m);
+                if (!f) return null;
+                return (
+                  <span title={`Модель ждёт от первой пары ${Math.round(f.share * 100)}% разыгранных очков, то есть примерно ${f.points}:${f.target - f.points}. Больше — рейтинг растёт, меньше — снижается независимо от того, кто выиграл.`}
+                    style={{ fontSize: 10.5, color: C.slateFaint, border: `1px solid ${C.rule}`, borderRadius: 999, padding: "0 7px" }}>
+                    ожидание {f.points}:{f.target - f.points}
+                  </span>
+                );
+              })()}
               {/* Отметку ставит сервер в момент сохранения, не браузер. */}
               {saved && fmtTime(sm.scoredAt) && (
                 <span style={{ fontSize: 10.5, color: C.slateFaint, marginLeft: "auto" }} title={fmtDateTime(sm.scoredAt)}>
@@ -633,7 +669,7 @@ function ManualRoundEditor({ tournament, players, playersById, onSave, onCancel,
 // ============================================================================
 // Tournament view
 // ============================================================================
-function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit, isAdmin, levels }) {
+function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit, isAdmin, levels, pcrElo }) {
   const [local, setLocal] = useState(tournament);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -876,6 +912,24 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
         Раунды {local.rounds.length > 0 && <span style={{ color: C.slateFaint }}>· {local.rounds.length}</span>}
       </h3>
 
+      {/* Что именно гарантирует сетка — считано из неё самой при создании,
+          а не заявлено. Организатору это видно до первого матча. */}
+      {local.scheduled && local.scheduleReport && (
+        <div style={{ background: C.card, border: `1px solid ${C.rule}`, borderRadius: 12, padding: "12px 14px", marginBottom: 12, fontSize: 12.5, color: C.slate, lineHeight: 1.5 }}>
+          <b style={{ color: C.ink }}>Расписание составлено заранее, на весь турнир.</b>{" "}
+          Составы не зависят от результатов, поэтому пары не повторяются.
+          <div style={{ marginTop: 6, fontFamily: FONT_MONO, fontSize: 11.5, color: C.slateFaint }}>
+            {local.scheduleReport.rounds} раундов ·
+            пар {local.scheduleReport.partnerPairs} из {local.scheduleReport.possiblePairs},
+            повторов {local.scheduleReport.partnerRepeats} ·
+            с каждым соперником {local.scheduleReport.opponentMin === local.scheduleReport.opponentMax
+              ? `по ${local.scheduleReport.opponentMax}`
+              : `${local.scheduleReport.opponentMin}–${local.scheduleReport.opponentMax}`} раз
+            {local.scheduleReport.sitMax > 0 && ` · отдых ${local.scheduleReport.sitMin}–${local.scheduleReport.sitMax}`}
+          </div>
+        </div>
+      )}
+
       {local.rounds.length === 0 && (
         <div style={{ background: C.card, border: `1px dashed ${C.rule}`, borderRadius: 12, padding: 22, textAlign: "center", fontSize: 13.5, color: C.slateFaint, marginBottom: 12 }}>
           {local.manual
@@ -887,7 +941,7 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
       {local.rounds.map((r, i) => (
         <RoundCard key={i} round={r} roundIndex={i} playersById={playersById}
           savedMatches={((tournament.rounds || [])[i] || {}).matches || []}
-          pointsPerMatch={local.pointsPerMatch} onScore={onScore}
+          pointsPerMatch={local.pointsPerMatch} onScore={onScore} pcrElo={pcrElo}
           canEnter={canEdit && !local.finished} canEditSaved={isAdmin} />
       ))}
 
@@ -915,7 +969,11 @@ function TournamentView({ tournament, players, venues, onBack, onUpdate, canEdit
               + Раунд вручную
             </button>
           )}
-          {!local.finished && (
+          {/* У Американо сетка построена заранее и целиком, поэтому жеребьёвка
+              по ходу турнира не нужна: добавленный раунд сломал бы гарантию
+              «каждый с каждым в паре ровно один раз». Кнопка остаётся только
+              там, где раунды действительно строятся по ходу. */}
+          {!local.finished && !local.scheduled && (
             <button onClick={nextRound} disabled={busy || !lastComplete || tooFewActive}
               title={tooFewActive ? "В игре осталось меньше четырёх" : (!lastComplete ? "Сначала введите счёт всех матчей" : "")}
               style={{ ...btn(reachedTarget ? C.slate : C.court), opacity: busy || !lastComplete || tooFewActive ? 0.45 : 1 }}>
@@ -968,11 +1026,14 @@ function App() {
   // Хук обязан стоять ДО любых ранних return. Полный пересчёт истории стоит
   // десятки миллисекунд — привязываем его к данным, иначе он гонялся бы на
   // каждое нажатие клавиши в форме создания турнира.
-  const pcrLevels = useMemo(() => {
-    const out = {};
-    if (!data) return out;
-    computePCR(data).forEach((r) => { out[r.id] = r.rating; });
-    return out;
+  // Один пересчёт на обе карты: уровень нужен движку жеребьёвки, Elo —
+  // ожидаемой доле очков в карточке раунда. Два отдельных useMemo гоняли бы
+  // полный пересчёт истории дважды.
+  const { levels: pcrLevels, elo: pcrElo } = useMemo(() => {
+    const levels = {}, elo = {};
+    if (!data) return { levels, elo };
+    computePCR(data).forEach((r) => { levels[r.id] = r.rating; elo[r.id] = r.elo; });
+    return { levels, elo };
   }, [data]);
 
   if (loadError) return <div style={{ padding: 24, fontFamily: FONT_BODY, color: C.negative }}>Не удалось загрузить данные: {loadError}</div>;
@@ -1025,7 +1086,7 @@ function App() {
         </div>
 
         {open ? (
-          <TournamentView tournament={open} players={players} venues={venues} canEdit={canEdit} isAdmin={isAdmin} levels={pcrLevels}
+          <TournamentView tournament={open} players={players} venues={venues} canEdit={canEdit} isAdmin={isAdmin} levels={pcrLevels} pcrElo={pcrElo}
             onBack={() => setOpenId(null)} onUpdate={update} />
         ) : (
           <>
