@@ -470,8 +470,36 @@ async function loadBlob() {
     throw new Error(`github ${r.status}${body ? `: ${body.slice(0, 300)}` : ""}`);
   }
   const json = await r.json();
-  const content = Buffer.from(json.content, "base64").toString("utf8");
-  return content ? JSON.parse(content) : {};
+  let content = json.encoding === "base64" && json.content
+    ? Buffer.from(json.content, "base64").toString("utf8")
+    : "";
+  // Contents API отдаёт содержимое только для файлов до 1 МиБ. Всё, что больше,
+  // приходит с encoding:"none" и ПУСТЫМ content — без признака ошибки, со
+  // статусом 200. 26 декабря база перешла этот порог (1 048 887 байт, на 311
+  // байт больше лимита), пустой ответ был прочитан как пустая база, и первое
+  // же автосохранение записало поверх 31 байт. Проверка на затирание не помогла:
+  // она сравнивает новое со старым, а старое тоже прочиталось как пустое.
+  // Blobs API тех же ограничений не имеет и отдаёт base64 до 100 МБ.
+  if (!content && json.sha) {
+    const br = await githubRequest("GET", `/repos/${GITHUB_REPO}/git/blobs/${json.sha}`);
+    if (!br.ok) {
+      const body = await br.text().catch(() => "");
+      throw new Error(`github blobs ${br.status} (файл ${json.size} байт, Contents API содержимое не отдал)${body ? `: ${body.slice(0, 300)}` : ""}`);
+    }
+    const bj = await br.json();
+    content = bj.encoding === "base64" && bj.content ? Buffer.from(bj.content, "base64").toString("utf8") : "";
+  }
+  // Пустой ответ на непустой файл больше никогда не выглядит пустой базой:
+  // это ошибка чтения, и сервер обязан её назвать, а не отдать {} наверх.
+  if (!content) {
+    if (json.size > 0) {
+      const err = new Error(`github: файл данных ${GITHUB_DATA_PATH} существует (${json.size} байт), но содержимое прочитать не удалось. Запись заблокирована, чтобы не затереть базу.`);
+      err.code = "data-unreadable";
+      throw err;
+    }
+    return {};
+  }
+  return JSON.parse(content);
 }
 
 async function saveBlob(data) {
@@ -560,12 +588,30 @@ async function saveBlobInner(data, attempt = 1, allowDestructive = false) {
   if (getR.ok) {
     const j = await getR.json();
     sha = j.sha;
-    // Содержимое уже пришло этим же запросом — разбираем его для проверки ниже,
-    // отдельного обращения к GitHub не требуется.
+    // Содержимое обычно приходит этим же запросом. Но свыше 1 МиБ Contents API
+    // отдаёт пустой content со статусом 200 — тогда дочитываем через Blobs API.
+    // Без этого currentData оставался null, assessDestructiveWrite на null молча
+    // возвращает «проблем нет», и защита от затирания выключалась ровно в тот
+    // момент, когда база становилась достаточно большой, чтобы её потеря стоила
+    // дорого. Так 26 декабря и была стёрта база.
     try {
-      const txt = Buffer.from(j.content, "base64").toString("utf8");
+      let txt = j.encoding === "base64" && j.content ? Buffer.from(j.content, "base64").toString("utf8") : "";
+      if (!txt && j.sha) {
+        const br = await githubRequest("GET", `/repos/${GITHUB_REPO}/git/blobs/${j.sha}`);
+        if (br.ok) {
+          const bj = await br.json();
+          txt = bj.encoding === "base64" && bj.content ? Buffer.from(bj.content, "base64").toString("utf8") : "";
+        }
+      }
       currentData = txt ? JSON.parse(txt) : null;
     } catch { currentData = null; }
+    // Файл есть и непустой, а прочитать его не удалось — записывать поверх
+    // нельзя: сравнивать не с чем, и любая запись пройдёт без проверки.
+    if (currentData === null && j.size > 0 && !allowDestructive) {
+      const err = new Error(`Запись отклонена: текущая база (${j.size} байт) не читается, сравнить с ней новое состояние невозможно. Повторите позже.`);
+      err.code = "current-unreadable";
+      throw err;
+    }
   } else if (getR.status !== 404) {
     const body = await getR.text().catch(() => "");
     throw new Error(`github ${getR.status}${body ? `: ${body.slice(0, 300)}` : ""}`);
